@@ -285,9 +285,13 @@ export async function runFullAnalysis(
   if (rankingSource === 'pokebattler' && !options.useOfflineFallbackOnly) {
     try {
       options.onProgress?.({ stage: 'Loading Pokébattler raid rankings…', pct: 28 });
-      pbRankings = await loadPokebattlerTypeRankings(undefined, (msg, pct) => {
-        options.onProgress?.({ stage: msg, pct: 28 + Math.round(pct * 0.08) });
-      });
+      pbRankings = await loadPokebattlerTypeRankings(
+        undefined,
+        (msg, pct) => {
+          options.onProgress?.({ stage: msg, pct: 28 + Math.round(pct * 0.08) });
+        },
+        Boolean(options.forceRefreshCache),
+      );
     } catch (e) {
       console.warn('[pokebattler] rankings load failed, using internal model', e);
       pbRankings = null;

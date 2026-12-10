@@ -16,7 +16,8 @@ import { CPM } from './cpmTable';
 
 const PB_API = 'https://www.pokebattler.com/api/attackers';
 const CACHE_KEY = 'pokebattler_type_rankings_v1';
-const CACHE_TTL_MS = 12 * 3600 * 1000; // 12 h — rankings change with move/stat updates
+/** Raid meta moves; re-fetch at least a few times a day. */
+const CACHE_TTL_MS = 6 * 3600 * 1000; // 6 h (was 12 h)
 const USER_AGENT = 'PokeSort/1.0 (raid-sorter; +https://github.com; research/attribution to pokebattler.com)';
 
 export interface PbAttackerRow {
@@ -282,16 +283,27 @@ function saveCache(byType: Record<string, [string, number][]>): void {
   }
 }
 
+/** Drop the localStorage Pokébattler cache (used by Reset / force refresh). */
+export function clearPokebattlerCache(): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(CACHE_KEY);
+  } catch {
+    /* private mode */
+  }
+}
+
 /**
  * Fetch (or load cached) Pokébattler rankings for every raid type.
  * Returns Map<type, sorted [speciesId, score][]> with highest score first.
  * Requests are sequential to respect Pokébattler fair-use.
+ * @param forceRefresh when true, ignore the localStorage cache and re-fetch.
  */
 export async function loadPokebattlerTypeRankings(
   types: string[] = RAID_USEFUL_TYPES,
   onProgress?: (msg: string, pct: number) => void,
+  forceRefresh = false,
 ): Promise<TypeRankingMap> {
-  const cached = loadCache();
+  const cached = forceRefresh ? null : loadCache();
   if (cached) {
     const m = new Map<string, [string, number][]>();
     for (const [t, lst] of Object.entries(cached.byType)) {

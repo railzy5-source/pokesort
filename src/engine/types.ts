@@ -161,6 +161,20 @@ export interface PogoConfig {
   super_mega_protect_level: number;
   protect_dynamax: boolean;
   protect_gigantamax: boolean;
+  /** Protect Pokémon currently entered in a Showcase / contest. */
+  protect_contest: boolean;
+  /** Protect 0/0/0 IV (nundo) specimens. */
+  protect_nundo: boolean;
+  /** Protect memorable CP values (420, 666, 777, …). */
+  protect_memorable_cp: boolean;
+  /** Protect Shadows that purify into a hundo. */
+  protect_purify_hundo: boolean;
+  /** Protect legendary / mythical / ultra beast species tags (always-on in older builds). */
+  protect_legendary_tags: boolean;
+  /** Protect XXL size (Showcase contender). */
+  protect_xxl: boolean;
+  /** Hard IV % floor that always keeps a mon even when no other rule matches (was 97.7 hard-coded). */
+  protect_iv_trophy_pct: number;
   keep_copies: number;
   power_level_floor: number;
   manual_keep_ids?: string[];

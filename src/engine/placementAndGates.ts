@@ -805,6 +805,11 @@ export function classifyMons(
   const protectTagSet = new Set((cfg.protect_tag_names || []).map((t) => t.trim().toLowerCase()).filter(Boolean));
   const excludeTagSet = new Set((cfg.exclude_tag_names || []).map((t) => t.trim().toLowerCase()).filter(Boolean));
 
+  const upgradesKeepThreshold = Number(cfg.upgrades_keep_threshold ?? 20);
+  const buddyKmThreshold = Number(cfg.buddy_km_keep_threshold ?? 100);
+  const bestBuddyKmThreshold = Number(cfg.best_buddy_km_threshold ?? 50);
+  const superMegaLevel = Number(cfg.super_mega_protect_level ?? 1);
+
   for (const m of mons) {
     if (manualTransferIds.has(m.uid)) continue;
     if (manualKeepIds.has(m.uid)) m.protect.push('manual_keep');
@@ -814,8 +819,11 @@ export function classifyMons(
     if (m.is_costume && cfg.protect_costume) m.protect.push('costume');
     if (m.has_mega_unlocked && cfg.protect_mega_capable) m.protect.push('mega_unlocked');
     if (m.is_currently_mega && cfg.protect_currently_mega) m.protect.push('active_mega');
+    if (m.mega_level >= superMegaLevel && cfg.protect_super_mega) {
+      m.protect.push(`super_mega_L${m.mega_level}`);
+    }
     if (m.is_deployed && cfg.protect_deployed) m.protect.push('deployed');
-    if (m.in_contest) m.protect.push('contest');
+    if (m.in_contest && cfg.protect_contest !== false) m.protect.push('contest');
     if (m.has_third_move && cfg.protect_3rd_move) m.protect.push('3rd_move');
     if (m.is_tagged && cfg.protect_tagged) {
       const nonExcluded = m.mon_tags.filter((t) => !excludeTagSet.has(t.trim().toLowerCase()));
@@ -839,19 +847,58 @@ export function classifyMons(
       if (m.origin_events.length > 0) m.protect.push('origin_event');
       if (m.origin_move) m.protect.push('origin_move');
       if (m.is_fusion) m.protect.push('fusion');
+      if (
+        cfg.protect_gofest_2026 &&
+        m.origin_events.some((e) => String(e).toLowerCase().includes('gofest2026'))
+      ) {
+        m.protect.push('gofest_2026');
+      }
     }
-    if ((m.is_dynamax || m.is_gigantamax) && (cfg.protect_dynamax || cfg.protect_gigantamax)) {
-      m.protect.push(m.is_gigantamax ? 'gigantamax' : 'dynamax');
-    }
+    if (m.is_dynamax && cfg.protect_dynamax) m.protect.push('dynamax');
+    if (m.is_gigantamax && cfg.protect_gigantamax) m.protect.push('gigantamax');
     if (specialDex.has(m.dex)) m.protect.push('legendary_core');
+    if (
+      cfg.protect_legendary_tags !== false &&
+      m.species?.tags?.some((t) => t === 'legendary' || t === 'mythical' || t === 'ultrabeast')
+    ) {
+      const tag =
+        m.species.tags.find((t) => t === 'legendary' || t === 'mythical' || t === 'ultrabeast') ||
+        'legendary';
+      m.protect.push(tag);
+    }
     if (cfg.protect_hundo && m.a === 15 && m.d === 15 && m.s === 15) {
       m.protect.push('hundo');
-    } else if (m.purify_preview?.becomes_hundo) {
+    } else if (m.purify_preview?.becomes_hundo && cfg.protect_purify_hundo !== false) {
       m.protect.push('purify_hundo');
-    } else if (m.a === 0 && m.d === 0 && m.s === 0) {
+    } else if (m.a === 0 && m.d === 0 && m.s === 0 && cfg.protect_nundo !== false) {
       m.protect.push('nundo');
-    } else if (MEMORABLE_CP.has(m.cp)) {
+    } else if (MEMORABLE_CP.has(m.cp) && cfg.protect_memorable_cp !== false) {
       m.protect.push(`cp_${m.cp}`);
+    }
+    if (cfg.protect_high_upgrades && m.num_upgrades >= upgradesKeepThreshold) {
+      m.protect.push(`upgrades_${m.num_upgrades}`);
+    }
+    if (cfg.protect_high_buddy_km && m.buddy_km >= buddyKmThreshold) {
+      m.protect.push(`buddy_km_${Math.round(m.buddy_km)}`);
+    }
+    // Best Buddy: either explicit flag or distance at/above best-buddy threshold
+    if (
+      cfg.protect_best_buddy &&
+      (m.buddy_km >= bestBuddyKmThreshold || Boolean((m as { is_best_buddy?: boolean }).is_best_buddy))
+    ) {
+      m.protect.push('best_buddy');
+    }
+    if (cfg.protect_elite_move_holders && m.species) {
+      const eliteMoves = (m.species as { eliteMoves?: string[] }).eliteMoves || [];
+      if (eliteMoves.length > 0) {
+        const known = new Set((m.knows_moves || []).map((x) => String(x).toUpperCase()));
+        const held = eliteMoves.filter((em) => known.has(String(em).toUpperCase()));
+        if (held.length > 0) {
+          m.protect.push(`elite_move(${held[0]})`);
+        } else if (m.has_third_move || m.num_upgrades >= upgradesKeepThreshold || m.iv_pct >= 90) {
+          m.protect.push('may_hold_elite_move');
+        }
+      }
     }
     if (m.iv_pct >= protectIvPct) {
       getAux(auxMap, m).iv_hi = true;
@@ -1077,57 +1124,58 @@ export function classifyMons(
     );
     if (allEligible.length > 0) m.best_pvp = allEligible[0];
 
-    // Protect genuine Rank #1 PvP IV spreads (across GL/UL and active Little/Cup caps)
-    // and honor cfg.protect_top_pvp_iv_rank so top PvP IV spreads are never sent to Transfer/Trade.
-    const protectTopPvpRank = Number(cfg.protect_top_pvp_iv_rank ?? 10);
-    const stdPvpCaps = Array.from(new Set([...caps.filter((c) => c < 10000), 1500, 2500]));
-    let hasRank1Pvp = false;
-    let bestTopPvpRank: number | null = null;
-    for (const d of desc) {
-      if (d.endsWith('_mega') || d.endsWith('_primal')) continue;
-      const sp = dex.byId.get(d);
-      if (!sp) continue;
-      for (const cap of stdPvpCaps) {
-        if (m.cp > cap) continue;
-        const bestLvl = bestPvpLevel(sp.baseStats, cap, m.a, m.d, m.s);
-        if (!bestLvl || m.level > bestLvl[0] + 0.01) continue;
-        const ivR = dex.ivRank(d, cap, m.a, m.d, m.s);
-        if (!ivR) continue;
-        const rank = ivR[0];
-        const isRanked = Boolean(dex.pvpPos.get(cap)?.has(d));
-        if (rank === 1 && (bestLvl[1] >= cap * 0.85 || isRanked)) {
-          hasRank1Pvp = true;
-          break;
-        }
-        if (
-          protectTopPvpRank > 0 &&
-          rank <= protectTopPvpRank &&
-          isRanked &&
-          (dex.pvpPos.get(cap)?.get(d)?.[0] ?? 9999) <= 250
-        ) {
-          if (bestTopPvpRank === null || rank < bestTopPvpRank) {
-            bestTopPvpRank = rank;
+    // Protect top PvP IV spreads when enabled (was always-on hard protection).
+    if (cfg.protect_top_pvp_iv !== false) {
+      const protectTopPvpRank = Number(cfg.protect_top_pvp_iv_rank ?? 10);
+      const stdPvpCaps = Array.from(new Set([...caps.filter((c) => c < 10000), 1500, 2500]));
+      let hasRank1Pvp = false;
+      let bestTopPvpRank: number | null = null;
+      for (const d of desc) {
+        if (d.endsWith('_mega') || d.endsWith('_primal')) continue;
+        const sp = dex.byId.get(d);
+        if (!sp) continue;
+        for (const cap of stdPvpCaps) {
+          if (m.cp > cap) continue;
+          const bestLvl = bestPvpLevel(sp.baseStats, cap, m.a, m.d, m.s);
+          if (!bestLvl || m.level > bestLvl[0] + 0.01) continue;
+          const ivR = dex.ivRank(d, cap, m.a, m.d, m.s);
+          if (!ivR) continue;
+          const rank = ivR[0];
+          const isRanked = Boolean(dex.pvpPos.get(cap)?.has(d));
+          if (rank === 1 && (bestLvl[1] >= cap * 0.85 || isRanked)) {
+            hasRank1Pvp = true;
+            break;
+          }
+          if (
+            protectTopPvpRank > 0 &&
+            rank <= protectTopPvpRank &&
+            isRanked &&
+            (dex.pvpPos.get(cap)?.get(d)?.[0] ?? 9999) <= 250
+          ) {
+            if (bestTopPvpRank === null || rank < bestTopPvpRank) {
+              bestTopPvpRank = rank;
+            }
           }
         }
+        if (hasRank1Pvp) break;
       }
-      if (hasRank1Pvp) break;
-    }
-    if (!hasRank1Pvp && [...pvpList, ...cupList].some((e) => e.eligible && e.iv_rank === 1)) {
-      hasRank1Pvp = true;
-    }
-    if (!hasRank1Pvp && protectTopPvpRank > 0) {
-      const topCupOrLeague = [...pvpList, ...cupList].find(
-        (e) => e.eligible && e.iv_rank <= protectTopPvpRank && e.species_rank <= 250,
-      );
-      if (topCupOrLeague && (bestTopPvpRank === null || topCupOrLeague.iv_rank < bestTopPvpRank)) {
-        bestTopPvpRank = topCupOrLeague.iv_rank;
+      if (!hasRank1Pvp && [...pvpList, ...cupList].some((e) => e.eligible && e.iv_rank === 1)) {
+        hasRank1Pvp = true;
       }
-    }
-    if (!manualTransferIds.has(m.uid)) {
-      if (hasRank1Pvp && !m.protect.includes('pvp_iv_#1')) {
-        m.protect.push('pvp_iv_#1');
-      } else if (bestTopPvpRank !== null && !m.protect.some((p) => p.startsWith('pvp_iv_'))) {
-        m.protect.push(`pvp_iv_#${bestTopPvpRank}`);
+      if (!hasRank1Pvp && protectTopPvpRank > 0) {
+        const topCupOrLeague = [...pvpList, ...cupList].find(
+          (e) => e.eligible && e.iv_rank <= protectTopPvpRank && e.species_rank <= 250,
+        );
+        if (topCupOrLeague && (bestTopPvpRank === null || topCupOrLeague.iv_rank < bestTopPvpRank)) {
+          bestTopPvpRank = topCupOrLeague.iv_rank;
+        }
+      }
+      if (!manualTransferIds.has(m.uid)) {
+        if (hasRank1Pvp && !m.protect.includes('pvp_iv_#1')) {
+          m.protect.push('pvp_iv_#1');
+        } else if (bestTopPvpRank !== null && !m.protect.some((p) => p.startsWith('pvp_iv_'))) {
+          m.protect.push(`pvp_iv_#${bestTopPvpRank}`);
+        }
       }
     }
   }
@@ -1541,13 +1589,17 @@ export function classifyMons(
       m.role = `Collection (${m.protect.slice(0, 2).join(', ')})`;
       m.why_keep = `Kept in Collection: ${m.protect.join(', ')}.`;
       aux.verdict_priority = 6;
-    } else if (m.raw.size === 5) {
+    } else if (m.raw.size === 5 && cfg.protect_xxl !== false) {
       m.protect.push('xxl_showcase');
       m.verdict = 'KEEP';
       m.role = 'XXL Showcase contender';
       m.why_keep = 'Kept in Collection: XXL size qualifies for PokéStop Showcases.';
       aux.verdict_priority = 6;
-    } else if (!m.is_shadow && m.iv_pct >= 97.7) {
+    } else if (
+      !m.is_shadow &&
+      m.iv_pct >= Number(cfg.protect_iv_trophy_pct ?? 97.7) &&
+      Number(cfg.protect_iv_trophy_pct ?? 97.7) > 0
+    ) {
       m.verdict = 'KEEP';
       m.role = `Collection (${m.iv_pct}% IV trophy)`;
       m.why_keep = `High-IV (${m.iv_pct}%) specimen kept in Collection.`;

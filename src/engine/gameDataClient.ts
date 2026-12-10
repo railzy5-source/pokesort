@@ -21,8 +21,12 @@ const DB_NAME = 'pogo-sorter-cache';
 const DB_VERSION = 1;
 const STORE_NAME = 'entries';
 
-const MAX_AGE_MS = 7 * 86400 * 1000;
-const FEED_AGE_MS = 3 * 3600 * 1000;
+/** Slow-changing bulk data (species stats, moves). Still revalidated periodically. */
+const MAX_AGE_MS = 3 * 86400 * 1000; // 3 days (was 7)
+/** League/cup rankings — meta shifts weekly; refresh at least daily on each run. */
+const RANKINGS_AGE_MS = 12 * 3600 * 1000; // 12 hours
+/** Events & current raid bosses — change several times a day. */
+const FEED_AGE_MS = 30 * 60 * 1000; // 30 minutes (was 3 hours)
 
 interface CacheEntry<T = unknown> {
   key: string;
@@ -136,6 +140,12 @@ export function rankingRows(payload: unknown): PvPokeRankingEntry[] {
   return [];
 }
 
+function ttlForPvPokePath(rel: string): number {
+  // Rankings & meta groups change with the meta; refresh more often than the gamemaster.
+  if (rel.startsWith('rankings/') || rel.startsWith('groups/')) return RANKINGS_AGE_MS;
+  return MAX_AGE_MS;
+}
+
 async function getPvPokeCached<T>(
   rel: string,
   refresh: boolean,
@@ -144,7 +154,8 @@ async function getPvPokeCached<T>(
   const key = `pvpoke:${rel}`;
   const cached = await idbGet<T>(key);
   const now = Date.now();
-  const isFresh = cached && now - cached.ts <= MAX_AGE_MS;
+  const ttl = ttlForPvPokePath(rel);
+  const isFresh = cached && now - cached.ts <= ttl;
 
   if (!refresh && isFresh && cached) {
     return { data: cached.data, ageDays: (now - cached.ts) / 86400000, fromNet: false };
@@ -546,7 +557,8 @@ export async function loadRemoteGameData(opts: {
     };
   }
 
-  // ScrapedDuck events & raids
+  // ScrapedDuck events & raids — live daily content; always revalidate when online
+  // so "Today" / raid bosses / events update on every analysis run.
   onProgress?.({ stage: 'Loading live events & raid bosses...', pct: 48 });
   let events: ScrapedEvent[] = [];
   let raids: ScrapedRaid[] = [];
@@ -554,13 +566,14 @@ export async function loadRemoteGameData(opts: {
   let feedAgeHours: number | null = null;
 
   const evCache = await idbGet<{ events: ScrapedEvent[]; raids: ScrapedRaid[] }>('scrapedduck:events');
-  const evFresh = evCache && Date.now() - evCache.ts <= FEED_AGE_MS;
-  if (!refresh && evFresh && evCache) {
-    events = evCache.data.events;
-    raids = evCache.data.raids;
-    eventsOk = true;
-    feedAgeHours = Math.round(((Date.now() - evCache.ts) / 3600000) * 10) / 10;
-  } else if (!offlineOnly) {
+  const evAgeMs = evCache ? Date.now() - evCache.ts : Infinity;
+  const evFresh = Boolean(evCache && evAgeMs <= FEED_AGE_MS);
+
+  // Prefer network on every online run. Only skip if the feed is still very fresh
+  // (< 30 min) to avoid hammering ScrapedDuck on rapid re-runs. forceRefresh always hits the network.
+  const shouldFetchEvents = !offlineOnly && (refresh || !evFresh || !evCache);
+
+  if (shouldFetchEvents) {
     try {
       const [evJson, rdJson] = await Promise.all([
         fetchJsonWithTimeout<ScrapedEvent[]>(EVENTS_URL, 15000),
@@ -576,14 +589,14 @@ export async function loadRemoteGameData(opts: {
         events = evCache.data.events;
         raids = evCache.data.raids;
         eventsOk = true;
-        feedAgeHours = Math.round(((Date.now() - evCache.ts) / 3600000) * 10) / 10;
+        feedAgeHours = Math.round((evAgeMs / 3600000) * 10) / 10;
       }
     }
   } else if (evCache) {
     events = evCache.data.events;
     raids = evCache.data.raids;
     eventsOk = true;
-    feedAgeHours = Math.round(((Date.now() - evCache.ts) / 3600000) * 10) / 10;
+    feedAgeHours = Math.round((evAgeMs / 3600000) * 10) / 10;
   }
 
   return {
