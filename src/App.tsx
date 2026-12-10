@@ -54,6 +54,7 @@ import {
   type CacheSummary,
 } from './engine/gameDataClient';
 import { buildOfflineFallbackData } from './engine/offlineFallback';
+import { clearPokebattlerCache } from './engine/pokebattlerRankings';
 import { createPveContext, Dex } from './engine/pveModel';
 import { generateSamplePgsStatsJson } from './engine/sampleGenerator';
 import { runFullAnalysisInWorker, type UserConfigInput } from './engine/sorterEngine';
@@ -295,8 +296,14 @@ export default function App() {
 
   const handleRefreshCache = async () => {
     await clearRemoteCache();
+    clearPokebattlerCache();
     await refreshCacheStatus();
-    notify('Cleared cached PvPoke & PokeMiners data');
+    if (rawExport) {
+      notify('Cleared caches — re-fetching rankings, events & raid bosses…');
+      await runAnalysis(rawExport, undefined, true, true);
+    } else {
+      notify('Cleared PvPoke, PokeMiners, events & Pokébattler caches');
+    }
   };
 
   const handleInspectId = useCallback(
