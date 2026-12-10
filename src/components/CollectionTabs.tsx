@@ -858,6 +858,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     (eff.pvp?.cups ?? ['little', 'fantasy']).map(String),
   );
   const [protectIv, setProtectIv] = useState<number>(Number(eff.protect_iv_pct));
+  const [ivProtectMax, setIvProtectMax] = useState<number>(Number(eff.iv_protect_max_per_species ?? 1));
   const [raidMinIv, setRaidMinIv] = useState<number>(Number(eff.raid.min_iv_pct));
   const [raidMinAtk, setRaidMinAtk] = useState<number>(Number(eff.raid.min_atk_iv));
   const [respectFast, setRespectFast] = useState<boolean>(eff.max_battle.respect_current_fast_move !== false);
@@ -867,6 +868,45 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [excludeTagText, setExcludeTagText] = useState<string>(
     (eff.exclude_tag_names || []).map(String).join(', '),
   );
+
+  // All protect toggles & thresholds (previously hard-capped defaults with no Settings control)
+  const [pFavorite, setPFavorite] = useState(Boolean(eff.protect_favorite));
+  const [pLucky, setPLucky] = useState(Boolean(eff.protect_lucky));
+  const [pShiny, setPShiny] = useState(Boolean(eff.protect_shiny));
+  const [pCostume, setPCostume] = useState(Boolean(eff.protect_costume));
+  const [pHundo, setPHundo] = useState(Boolean(eff.protect_hundo));
+  const [pNundo, setPNundo] = useState(eff.protect_nundo !== false);
+  const [pPurifyHundo, setPPurifyHundo] = useState(eff.protect_purify_hundo !== false);
+  const [pMemorableCp, setPMemorableCp] = useState(eff.protect_memorable_cp !== false);
+  const [pLocationCard, setPLocationCard] = useState(Boolean(eff.protect_location_card));
+  const [pOriginEvents, setPOriginEvents] = useState(Boolean(eff.protect_origin_events));
+  const [pGofest2026, setPGofest2026] = useState(Boolean(eff.protect_gofest_2026));
+  const [p3rdMove, setP3rdMove] = useState(Boolean(eff.protect_3rd_move));
+  const [pEliteMoves, setPEliteMoves] = useState(Boolean(eff.protect_elite_move_holders));
+  const [pHighUpgrades, setPHighUpgrades] = useState(Boolean(eff.protect_high_upgrades));
+  const [upgradesThreshold, setUpgradesThreshold] = useState<number>(Number(eff.upgrades_keep_threshold ?? 20));
+  const [pBestBuddy, setPBestBuddy] = useState(Boolean(eff.protect_best_buddy));
+  const [pHighBuddyKm, setPHighBuddyKm] = useState(Boolean(eff.protect_high_buddy_km));
+  const [buddyKmThreshold, setBuddyKmThreshold] = useState<number>(Number(eff.buddy_km_keep_threshold ?? 100));
+  const [bestBuddyKmThreshold, setBestBuddyKmThreshold] = useState<number>(
+    Number(eff.best_buddy_km_threshold ?? 50),
+  );
+  const [pDeployed, setPDeployed] = useState(Boolean(eff.protect_deployed));
+  const [pTagged, setPTagged] = useState(Boolean(eff.protect_tagged));
+  const [pMegaCapable, setPMegaCapable] = useState(Boolean(eff.protect_mega_capable));
+  const [pCurrentlyMega, setPCurrentlyMega] = useState(Boolean(eff.protect_currently_mega));
+  const [pSuperMega, setPSuperMega] = useState(Boolean(eff.protect_super_mega));
+  const [superMegaLevel, setSuperMegaLevel] = useState<number>(Number(eff.super_mega_protect_level ?? 1));
+  const [pDynamax, setPDynamax] = useState(Boolean(eff.protect_dynamax));
+  const [pGigantamax, setPGigantamax] = useState(Boolean(eff.protect_gigantamax));
+  const [pContest, setPContest] = useState(eff.protect_contest !== false);
+  const [pLegendaryTags, setPLegendaryTags] = useState(eff.protect_legendary_tags !== false);
+  const [pXxl, setPXxl] = useState(eff.protect_xxl !== false);
+  const [pTopPvpIv, setPTopPvpIv] = useState(eff.protect_top_pvp_iv !== false);
+  const [topPvpIvRank, setTopPvpIvRank] = useState<number>(Number(eff.protect_top_pvp_iv_rank ?? 10));
+  const [ivTrophyPct, setIvTrophyPct] = useState<number>(Number(eff.protect_iv_trophy_pct ?? 97.7));
+  const [powerLevelFloor, setPowerLevelFloor] = useState<number>(Number(eff.power_level_floor ?? 25));
+  const [keepCopies, setKeepCopies] = useState<number>(Number(eff.keep_copies ?? 2));
 
   const availableLeagues: { id: string; label: string }[] = [
     { id: '1500', label: 'Great (1500)' },
@@ -900,8 +940,44 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const buildNext = (): UserConfigInput => ({
     ...userCfg,
     protect_iv_pct: protectIv,
+    iv_protect_max_per_species: ivProtectMax,
     protect_tag_names: parseTagList(protectTagText),
     exclude_tag_names: parseTagList(excludeTagText),
+    protect_favorite: pFavorite,
+    protect_lucky: pLucky,
+    protect_shiny: pShiny,
+    protect_costume: pCostume,
+    protect_hundo: pHundo,
+    protect_nundo: pNundo,
+    protect_purify_hundo: pPurifyHundo,
+    protect_memorable_cp: pMemorableCp,
+    protect_location_card: pLocationCard,
+    protect_origin_events: pOriginEvents,
+    protect_gofest_2026: pGofest2026,
+    protect_3rd_move: p3rdMove,
+    protect_elite_move_holders: pEliteMoves,
+    protect_high_upgrades: pHighUpgrades,
+    upgrades_keep_threshold: upgradesThreshold,
+    protect_best_buddy: pBestBuddy,
+    protect_high_buddy_km: pHighBuddyKm,
+    buddy_km_keep_threshold: buddyKmThreshold,
+    best_buddy_km_threshold: bestBuddyKmThreshold,
+    protect_deployed: pDeployed,
+    protect_tagged: pTagged,
+    protect_mega_capable: pMegaCapable,
+    protect_currently_mega: pCurrentlyMega,
+    protect_super_mega: pSuperMega,
+    super_mega_protect_level: superMegaLevel,
+    protect_dynamax: pDynamax,
+    protect_gigantamax: pGigantamax,
+    protect_contest: pContest,
+    protect_legendary_tags: pLegendaryTags,
+    protect_xxl: pXxl,
+    protect_top_pvp_iv: pTopPvpIv,
+    protect_top_pvp_iv_rank: topPvpIvRank,
+    protect_iv_trophy_pct: ivTrophyPct,
+    power_level_floor: powerLevelFloor,
+    keep_copies: keepCopies,
     pvp: { ...pvpCfg, leagues: Array.from(new Set(['1500', ...leagues])), cups },
     raid: { ...raidCfg, min_iv_pct: raidMinIv, min_atk_iv: raidMinAtk },
     max_battle: { ...maxCfg, respect_current_fast_move: respectFast },
@@ -1002,7 +1078,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
         <div className="rounded-xl border border-slate-200/80 bg-white p-5 dark:border-slate-800/90 dark:bg-[#0F1B28]">
           <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-            Protection &amp; Gate Thresholds
+            Gate Thresholds
           </h2>
           <div className="mt-3 space-y-3 text-xs">
             <label className="flex items-center justify-between gap-4">
@@ -1012,6 +1088,35 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 step="0.1"
                 value={protectIv}
                 onChange={(e) => setProtectIv(Number(e.target.value))}
+                className="w-24 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-right font-mono focus:border-teal-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900"
+              />
+            </label>
+            <label className="flex items-center justify-between gap-4">
+              <span className="text-slate-600 dark:text-slate-300">
+                Max high-IV protects per species
+                <span className="block text-[11px] text-slate-500">Only the best N above the IV floor are kept.</span>
+              </span>
+              <input
+                type="number"
+                min={0}
+                max={20}
+                value={ivProtectMax}
+                onChange={(e) => setIvProtectMax(Number(e.target.value))}
+                className="w-24 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-right font-mono focus:border-teal-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900"
+              />
+            </label>
+            <label className="flex items-center justify-between gap-4">
+              <span className="text-slate-600 dark:text-slate-300">
+                IV trophy keep %
+                <span className="block text-[11px] text-slate-500">Always keep non-shadows at/above this % (0 = off).</span>
+              </span>
+              <input
+                type="number"
+                step="0.1"
+                min={0}
+                max={100}
+                value={ivTrophyPct}
+                onChange={(e) => setIvTrophyPct(Number(e.target.value))}
                 className="w-24 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-right font-mono focus:border-teal-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900"
               />
             </label>
@@ -1035,8 +1140,29 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 className="w-24 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-right font-mono focus:border-teal-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900"
               />
             </label>
-            
-            
+            <label className="flex items-center justify-between gap-4">
+              <span className="text-slate-600 dark:text-slate-300">Power-up level floor (notes)</span>
+              <input
+                type="number"
+                min={1}
+                max={50}
+                step={0.5}
+                value={powerLevelFloor}
+                onChange={(e) => setPowerLevelFloor(Number(e.target.value))}
+                className="w-24 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-right font-mono focus:border-teal-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900"
+              />
+            </label>
+            <label className="flex items-center justify-between gap-4">
+              <span className="text-slate-600 dark:text-slate-300">Default keep copies</span>
+              <input
+                type="number"
+                min={1}
+                max={20}
+                value={keepCopies}
+                onChange={(e) => setKeepCopies(Number(e.target.value))}
+                className="w-24 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-right font-mono focus:border-teal-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900"
+              />
+            </label>
             <label className="flex items-start justify-between gap-4">
               <span className="text-slate-600 dark:text-slate-300">
                 Max Battles: use each Dynamax Pokémon&apos;s current fast move
@@ -1062,7 +1188,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               />
             </label>
             <label className="block space-y-1">
-              <span className="text-slate-600 dark:text-slate-300">In-game tags to IGNORE when protecting, e.g. a tag you use for Pokémon to transfer (comma-separated)</span>
+              <span className="text-slate-600 dark:text-slate-300">In-game tags to IGNORE when protecting (comma-separated)</span>
               <input
                 type="text"
                 value={excludeTagText}
@@ -1072,6 +1198,117 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               />
             </label>
           </div>
+        </div>
+      </div>
+
+      {/* Full protection toggles — every rule is settings-driven, no hard caps */}
+      <div className="rounded-xl border border-slate-200/80 bg-white p-5 dark:border-slate-800/90 dark:bg-[#0F1B28]">
+        <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+          Collection Protections
+        </h2>
+        <p className="mt-1 text-[11px] text-slate-500">
+          Every keep rule is listed here. Turn any off to stop it from blocking Transfer/Trade. Previously several of these were hard-coded.
+        </p>
+        <div className="mt-4 grid gap-x-6 gap-y-2 sm:grid-cols-2 lg:grid-cols-3 text-xs">
+          {(
+            [
+              ['Favorite', pFavorite, setPFavorite],
+              ['Lucky', pLucky, setPLucky],
+              ['Shiny', pShiny, setPShiny],
+              ['Costume', pCostume, setPCostume],
+              ['Hundo (15/15/15)', pHundo, setPHundo],
+              ['Nundo (0/0/0)', pNundo, setPNundo],
+              ['Purify → hundo', pPurifyHundo, setPPurifyHundo],
+              ['Memorable CP (420, 666…)', pMemorableCp, setPMemorableCp],
+              ['Special background', pLocationCard, setPLocationCard],
+              ['Origin / event', pOriginEvents, setPOriginEvents],
+              ['GO Fest 2026 origin', pGofest2026, setPGofest2026],
+              ['Has 2nd charged move', p3rdMove, setP3rdMove],
+              ['Elite / legacy move holders', pEliteMoves, setPEliteMoves],
+              ['Heavily powered up', pHighUpgrades, setPHighUpgrades],
+              ['Best Buddy', pBestBuddy, setPBestBuddy],
+              ['High buddy distance', pHighBuddyKm, setPHighBuddyKm],
+              ['Deployed in gym', pDeployed, setPDeployed],
+              ['Tagged (see tag lists)', pTagged, setPTagged],
+              ['Mega unlocked / capable', pMegaCapable, setPMegaCapable],
+              ['Currently Mega', pCurrentlyMega, setPCurrentlyMega],
+              ['Super Mega', pSuperMega, setPSuperMega],
+              ['Dynamax', pDynamax, setPDynamax],
+              ['Gigantamax', pGigantamax, setPGigantamax],
+              ['In Showcase / contest', pContest, setPContest],
+              ['Legendary / Mythical / UB tags', pLegendaryTags, setPLegendaryTags],
+              ['XXL Showcase size', pXxl, setPXxl],
+              ['Top PvP IV spreads', pTopPvpIv, setPTopPvpIv],
+            ] as [string, boolean, (v: boolean) => void][]
+          ).map(([label, checked, set]) => (
+            <label key={label} className="flex items-center justify-between gap-3 rounded-lg border border-slate-100 px-2.5 py-1.5 dark:border-slate-800">
+              <span className="text-slate-600 dark:text-slate-300">{label}</span>
+              <input
+                type="checkbox"
+                checked={checked}
+                onChange={(e) => set(e.target.checked)}
+                className="h-4 w-4 shrink-0"
+              />
+            </label>
+          ))}
+        </div>
+
+        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 text-xs border-t border-slate-100 pt-4 dark:border-slate-800">
+          <label className="flex items-center justify-between gap-3">
+            <span className="text-slate-600 dark:text-slate-300">Upgrades keep threshold</span>
+            <input
+              type="number"
+              min={0}
+              value={upgradesThreshold}
+              onChange={(e) => setUpgradesThreshold(Number(e.target.value))}
+              className="w-20 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-right font-mono focus:border-teal-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900"
+            />
+          </label>
+          <label className="flex items-center justify-between gap-3">
+            <span className="text-slate-600 dark:text-slate-300">Buddy km keep threshold</span>
+            <input
+              type="number"
+              min={0}
+              value={buddyKmThreshold}
+              onChange={(e) => setBuddyKmThreshold(Number(e.target.value))}
+              className="w-20 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-right font-mono focus:border-teal-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900"
+            />
+          </label>
+          <label className="flex items-center justify-between gap-3">
+            <span className="text-slate-600 dark:text-slate-300">Best Buddy km threshold</span>
+            <input
+              type="number"
+              min={0}
+              value={bestBuddyKmThreshold}
+              onChange={(e) => setBestBuddyKmThreshold(Number(e.target.value))}
+              className="w-20 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-right font-mono focus:border-teal-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900"
+            />
+          </label>
+          <label className="flex items-center justify-between gap-3">
+            <span className="text-slate-600 dark:text-slate-300">Super Mega min level</span>
+            <input
+              type="number"
+              min={0}
+              max={3}
+              value={superMegaLevel}
+              onChange={(e) => setSuperMegaLevel(Number(e.target.value))}
+              className="w-20 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-right font-mono focus:border-teal-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900"
+            />
+          </label>
+          <label className="flex items-center justify-between gap-3">
+            <span className="text-slate-600 dark:text-slate-300">
+              Top PvP IV rank protect
+              <span className="block text-[11px] text-slate-500">Protect IV ranks ≤ this (1 = only rank #1).</span>
+            </span>
+            <input
+              type="number"
+              min={0}
+              max={100}
+              value={topPvpIvRank}
+              onChange={(e) => setTopPvpIvRank(Number(e.target.value))}
+              className="w-20 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-right font-mono focus:border-teal-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900"
+            />
+          </label>
         </div>
       </div>
     </div>

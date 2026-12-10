@@ -462,10 +462,11 @@ export const UploadWorkbench: React.FC<UploadWorkbenchProps> = ({
                 type="button"
                 onClick={onRefreshCache}
                 disabled={busy}
+                title="Clear caches and re-download PvP rankings, raid rankings, events & bosses"
                 className="inline-flex items-center gap-1 rounded-full border-2 border-slate-200 px-2.5 py-1 text-xs font-semibold text-slate-600 hover:border-teal-400 hover:text-teal-700 dark:border-slate-600 dark:text-slate-300 dark:hover:text-teal-300 disabled:opacity-50"
               >
                 <RefreshCw className="h-3 w-3" />
-                Reset
+                Refresh data
               </button>
             </div>
             <div className="space-y-2.5 text-xs text-slate-600 dark:text-slate-400">
