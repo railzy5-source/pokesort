@@ -85,6 +85,8 @@ export interface RaidAssessment {
   movesNote?: string;
   /** Stage 4: real DPS of the specimen's current moveset (0 if unevolved or fast move unreadable). */
   currentDps: number;
+  /** Theoretical DPS of the current moveset if this specimen were level 40 (ignores power-up cost). */
+  currentL40Dps: number;
   /** Stage 4: best attainable moveset DPS (including Elite TMs) at L40 for this specimen. */
   bestAttainableDps: number;
   /** Stage 4: best moveset DPS reachable with regular TMs only (no Elite TM). */
@@ -499,21 +501,22 @@ export function assessRaidMon(args: AssessArgs): RaidAssessment | null {
     );
   };
 
-  // Compute Stage 4 per-specimen DPS breakdown at the specimen's CURRENT level.
-  let currentDps = 0;
-  if (!evolveFirst && !unreadable && knownFast) {
+  // Compute Stage 4 per-specimen DPS breakdown at the specimen's CURRENT level and its L40 theoretical ceiling.
+  let currentL40Dps = 0;
+  if (!unreadable && knownFast) {
     const kfm = prepped.fasts.find((f) => up(f.moveId) === knownFast.ident);
     if (kfm) {
-      currentDps = atk * bulk * fastOnlyDpsPerAtk(kfm, attackerTypes, atype) * nowScale;
+      currentL40Dps = atk * bulk * fastOnlyDpsPerAtk(kfm, attackerTypes, atype);
       for (const kc of knownCharged) {
         if (kc.dead) continue;
         const kcm = chargedById.get(kc.ident);
         if (kcm) {
-          currentDps = Math.max(currentDps, dpsOf(kfm, kcm) * nowScale);
+          currentL40Dps = Math.max(currentL40Dps, dpsOf(kfm, kcm));
         }
       }
     }
   }
+  const currentDps = evolveFirst ? 0 : currentL40Dps * nowScale;
   const nonBlockedPlans = plans.filter((p) => !p.frustrationBlocked);
   const afterRegularTmDps = Math.max(
     currentDps,
@@ -592,6 +595,7 @@ export function assessRaidMon(args: AssessArgs): RaidAssessment | null {
           ? `Fast move kept (${knownFast.label}): it sets this Pokémon's ${cap(mon.max_type || '')} Max Move`
           : undefined,
       currentDps: Math.round(currentDps * 100) / 100,
+      currentL40Dps: Math.round(currentL40Dps * 100) / 100,
       bestAttainableDps: Math.round(bestAttainableDps * 100) / 100,
       afterRegularTmDps: Math.round(afterRegularTmDps * 100) / 100,
       afterEliteTmDps: Math.round(afterEliteTmDps * 100) / 100,

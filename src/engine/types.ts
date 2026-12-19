@@ -940,6 +940,12 @@ export interface RaidTeamEntry {
   investment_status?: 'ALREADY_READY' | 'READY' | 'CHECK';
   /** Stage 4 View B: summary of affordable investments applied for View B. */
   investment_applied?: string[];
+  /** Which raid view this entry belongs to. */
+  view?: 'A' | 'B' | 'C';
+  /** Short label for the view: Ready, Upgraded, or Needs TM / weak moveset. */
+  view_label?: string;
+  /** True when the current moveset is unusable for this type (shown as a flagged placeholder in View C). */
+  weak_moveset?: boolean;
 }
 
 export type RaidEntryStatus = 'ready' | 'needs_powerup' | 'needs_tm' | 'blocked';
@@ -978,6 +984,34 @@ export interface RaidTeamTypeBlock {
     mega_energy: 'UNKNOWN';
   };
   entries: RaidTeamEntry[];
+  /** View A: strict team usable right now with current moves at current level. */
+  view_a?: {
+    entries: RaidTeamEntry[];
+    filled: number;
+    total: number;
+    needs_tm_suggestions: RaidTeamEntry[];
+  };
+  /** View B: theoretical L40 team using current moves (ignores current power-up cost). */
+  view_b?: {
+    entries: RaidTeamEntry[];
+    mega: RaidTeamTypeBlock['mega'];
+    filled: number;
+    total: number;
+    avg_team_dps: number;
+    label: string;
+  };
+  /** Future Mega/Primal candidates that are not unlocked yet. Never fill a slot. */
+  mega_candidates_not_unlocked?: {
+    id: string;
+    name: string;
+    from: string;
+    cp: number;
+    iv: string;
+    dps: number;
+    status: string;
+    status_label: string;
+    needs: string[];
+  }[];
   /** Owned Pokémon that are NOT in the slots but would be worth a TM / event / purify (best first). */
   fix_queue?: RaidTeamEntry[];
   /** Counts used for the status header. */
@@ -990,6 +1024,9 @@ export interface RaidTeamTypeBlock {
     mega: RaidTeamTypeBlock['mega'];
     avg_team_dps: number;
     upgrades_applied: number;
+    filled?: number;
+    total?: number;
+    weak_moveset_count?: number;
     check_candidates: {
       id: string;
       name: string;
@@ -1909,6 +1946,9 @@ export interface ReportJson {
         team: RaidTeamEntry[];
         fix_queue?: RaidTeamEntry[];
         status_counts?: { ready: number; needs_tm: number; blocked: number };
+        view_a?: RaidTeamTypeBlock['view_a'];
+        view_b?: RaidTeamTypeBlock['view_b'];
+        mega_candidates_not_unlocked?: RaidTeamTypeBlock['mega_candidates_not_unlocked'];
         after_investment?: RaidTeamTypeBlock['after_investment'];
         mega: RaidTeamTypeBlock['mega'];
         mega_candidate?: RaidTeamTypeBlock['mega_candidate'];

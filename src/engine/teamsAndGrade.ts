@@ -687,6 +687,12 @@ export function buildRaidTeams(
     pct: number;
     /** Score at the power-up target level, for the separate after-power-up tier. */
     powerUpScore: number;
+    /** Score usable RIGHT NOW with current moves at current level (strict View A). */
+    viewAScore: number;
+    /** View A percentage of the type reference. */
+    pctA: number;
+    /** Assessment of this Pokémon as its OWN current species (no evolution), for View B and View C weak fill. */
+    selfA: RaidAssessment | null;
     primary: boolean;
     speciesPbPoints: number;
   }
@@ -715,6 +721,7 @@ export function buildRaidTeams(
       const isDualMax = maxHolderUids.has(m.uid);
       if (isDualMax && currentFastType(dex, m) !== atype) continue;
       let best: AttackerCand | null = null;
+      let selfA: RaidAssessment | null = null;
       for (const d of dex.descendants(m.species.speciesId)) {
         const hit = dex.raidPos.get(atype)?.get(d);
         if (!hit || hit[0] > speciesRankCap) continue;
@@ -722,6 +729,7 @@ export function buildRaidTeams(
         if (!sp) continue;
         const a = assessRaidMon({ mon: m, species: sp, dex, cfg, teamType: atype, tmBag, dualRoleMax: isDualMax });
         if (!a || a.dps <= 0) continue;
+        if (d === m.species.speciesId) selfA = a;
 
         // Real moveset DPS scaling: ratio of assessed moveset DPS to species' best attainable moveset DPS
         // at the SAME level (current level for ready/moveset candidates).
@@ -746,12 +754,16 @@ export function buildRaidTeams(
           powerUpScore = a.dpsTarget;
         }
 
+        const viewAScore = usePb ? score : a.status === 'needs_powerup' ? a.dpsNow : a.dps;
         const cand: AttackerCand = {
           mon: m,
           sid: d,
           a,
           score,
           powerUpScore,
+          viewAScore,
+          pctA: (100 * viewAScore) / (ref || 1),
+          selfA: null,
           tie: raidSlotOrderScore(m, a.dps, d),
           source: usePb ? 'pokebattler' : 'internal',
           pct: (100 * score) / (ref || 1),
@@ -766,7 +778,13 @@ export function buildRaidTeams(
           best = cand;
         }
       }
-      if (best) cands.push(best);
+      if (best) {
+        if (!selfA && m.species) {
+          selfA = assessRaidMon({ mon: m, species: m.species, dex, cfg, teamType: atype, tmBag, dualRoleMax: isDualMax });
+        }
+        best.selfA = selfA;
+        cands.push(best);
+      }
     }
     return { atype, megaCand, ref, cands };
   });
@@ -797,46 +815,81 @@ export function buildRaidTeams(
   // 2a - Pokémon that can attack RIGHT NOW with the moves they know.
   // Hard level floor: below team_min_level cannot take a team/reserve slot (fixes L2 Galarian Articuno).
   // Species cap: at most max_same_species_per_type copies of the same species per type team.
+  // STRICT View A: current level and current moves only. needs_powerup means the moves ARE usable now, so it
+  // belongs here at its current level. needs_tm / evolution / blocked candidates are excluded from slots.
   const readyPairs: { atype: string; c: AttackerCand }[] = [];
-  for (const ctx of ctxs) for (const c of ctx.cands) if (c.a.status === 'ready') readyPairs.push({ atype: ctx.atype, c });
-  readyPairs.sort(byRelative);
+  for (const ctx of ctxs) {
+    for (const c of ctx.cands) {
+      if (c.a.status === 'ready' || c.a.status === 'needs_powerup') readyPairs.push({ atype: ctx.atype, c });
+    }
+  }
+  // Types still under 6: scan the rest of the box for current-level, current-moves attackers that the ranking cap missed.
+  for (const ctx of ctxs) {
+    const cap = teamCapNoMega(ctx);
+    const have = readyPairs.filter((p) => p.atype === ctx.atype && p.c.mon.level >= teamMinLevel).length;
+    if (have >= cap) continue;
+    const seen = new Set(readyPairs.filter((p) => p.atype === ctx.atype).map((p) => p.c.mon.uid));
+    for (const m of mons) {
+      if (isOutOfPlay(m) || allMegaUids.has(m.uid) || !m.species || seen.has(m.uid)) continue;
+      if (m.level < teamMinLevel) continue;
+      const isDualMax = maxHolderUids.has(m.uid);
+      if (isDualMax && currentFastType(dex, m) !== ctx.atype) continue;
+      const a = assessRaidMon({
+        mon: m,
+        species: m.species,
+        dex,
+        cfg,
+        teamType: ctx.atype,
+        tmBag,
+        dualRoleMax: isDualMax,
+      });
+      if (!a || (a.status !== 'ready' && a.status !== 'needs_powerup') || a.evolveFirst) continue;
+      const viewAScore = a.dpsNow;
+      const candA: AttackerCand = {
+        mon: m,
+        sid: m.species.speciesId,
+        a,
+        score: viewAScore,
+        powerUpScore: a.dpsTarget,
+        viewAScore,
+        pctA: (100 * viewAScore) / (ctx.ref || 1),
+        selfA: a,
+        tie: viewAScore,
+        source: typeUsesPb(ctx.atype) ? 'pokebattler' : 'internal',
+        pct: (100 * viewAScore) / (ctx.ref || 1),
+        primary: m.raid_type === ctx.atype,
+        speciesPbPoints: 0,
+      };
+      readyPairs.push({ atype: ctx.atype, c: candA });
+      seen.add(m.uid);
+    }
+  }
+  const byRelativeA = (x: { c: AttackerCand }, y: { c: AttackerCand }) =>
+    y.c.pctA - x.c.pctA || y.c.a.dpsNow - x.c.a.dpsNow || Number(y.c.primary) - Number(x.c.primary) || y.c.mon.iv_pct - x.c.mon.iv_pct;
+  readyPairs.sort(byRelativeA);
   for (const { atype, c } of readyPairs) {
     const ctx = ctxOf.get(atype)!;
     if (taken.has(c.mon.uid) || filled(atype) >= slotCap(ctx)) continue;
     if (c.mon.level < teamMinLevel) continue;
     if (countSpecies(atype, c.sid) >= maxSameSpecies) continue;
     // Reserve spots must clear the DPS floor so a weak off-meta Pokémon can't squat one.
-    if (filled(atype) >= teamCapNoMega(ctx) && c.pct < spareFloor) continue;
+    if (filled(atype) >= teamCapNoMega(ctx) && c.pctA < spareFloor) continue;
     taken.add(c.mon.uid);
     readyBy.get(atype)!.push(c);
     bumpSpecies(atype, c.sid);
   }
 
-  // 2b - open spots: Pokémon that need a TM you already HAVE, on their home type only.
+  // 2b removed: Pokémon that need a TM are NEVER placed in View A slots. They are listed as separate suggestions.
   const isDualMaxFix = (atype: string, c: AttackerCand) =>
     c.a.status === 'needs_tm' && maxHolderUids.has(c.mon.uid) && currentFastType(dex, c.mon) === atype;
-  const buildPairs: { atype: string; c: AttackerCand }[] = [];
-  for (const ctx of ctxs) {
-    for (const c of ctx.cands) {
-      if (c.a.status === 'needs_tm' && c.a.tmInBag && c.primary && (c.pct >= spareFloor || isDualMaxFix(ctx.atype, c))) buildPairs.push({ atype: ctx.atype, c });
-    }
-  }
-  buildPairs.sort(byRelative);
-  for (const { atype, c } of buildPairs) {
-    const ctx = ctxOf.get(atype)!;
-    if (taken.has(c.mon.uid) || filled(atype) >= slotCap(ctx)) continue;
-    if (c.mon.level < teamMinLevel) continue;
-    if (countSpecies(atype, c.sid) >= maxSameSpecies) continue;
-    taken.add(c.mon.uid);
-    buildBy.get(atype)!.push(c);
-    bumpSpecies(atype, c.sid);
-  }
 
-  // Order inside each team: ready first, then by combat score (PB points when live, else formula DPS).
+  // Order inside each team: View A by current-level DPS. Build spots stay empty (kept for compatibility).
   const byCombat = (x: AttackerCand, y: AttackerCand) =>
     y.score - x.score || y.tie - x.tie || y.a.dps - x.a.dps || y.mon.iv_pct - x.mon.iv_pct;
+  const byCombatA = (x: AttackerCand, y: AttackerCand) =>
+    y.a.dpsNow - x.a.dpsNow || y.viewAScore - x.viewAScore || y.mon.iv_pct - x.mon.iv_pct;
   for (const ctx of ctxs) {
-    readyBy.get(ctx.atype)!.sort(byCombat);
+    readyBy.get(ctx.atype)!.sort(byCombatA);
     buildBy.get(ctx.atype)!.sort(byCombat);
   }
 
@@ -845,20 +898,23 @@ export function buildRaidTeams(
   // weakest team spot of that type. Each such Pokémon is listed under ONE type (where it would be strongest).
   // ======================================================================
   const teamFloorScore = new Map<string, number>();
+  const teamUnderfilled = new Map<string, boolean>();
   for (const ctx of ctxs) {
     const placed = [...readyBy.get(ctx.atype)!, ...buildBy.get(ctx.atype)!];
     const teamSpots = placed.slice(0, teamCapNoMega(ctx));
+    const under = teamSpots.length < teamCapNoMega(ctx);
+    teamUnderfilled.set(ctx.atype, under);
     // Open team spot = anything worth fixing can improve it (compare combat score, not formula-only dps)
     teamFloorScore.set(
       ctx.atype,
-      teamSpots.length < teamCapNoMega(ctx) ? 0 : Math.min(...teamSpots.map((c) => c.score)),
+      under ? 0 : Math.min(...teamSpots.map((c) => (c.a.status === 'needs_powerup' ? c.viewAScore : c.score))),
     );
   }
   const fixPairs: { atype: string; c: AttackerCand }[] = [];
   for (const ctx of ctxs) {
     for (const c of ctx.cands) {
       if (taken.has(c.mon.uid) || c.a.status === 'ready' || c.a.status === 'needs_powerup') continue;
-      if (c.pct < spareFloor && !isDualMaxFix(ctx.atype, c)) continue;
+      if (c.pct < spareFloor && !teamUnderfilled.get(ctx.atype) && !isDualMaxFix(ctx.atype, c)) continue;
       if (c.score <= (teamFloorScore.get(ctx.atype) ?? 0)) continue; // would not improve this team
       fixPairs.push({ atype: ctx.atype, c });
     }
@@ -1055,13 +1111,8 @@ export function buildRaidTeams(
     sortedProposals.forEach((p, idx) => allocResultById.set(p.id, allocs[idx]));
   }
 
-  // Build View B placement per type using upgraded stats for READY proposals
+  // View C placement: current usable entries + affordable upgrades. Future Mega/Primal proposals NEVER take a slot.
   const viewBMegaByType = new Map(megaByType);
-  for (const p of sortedProposals) {
-    if (p.isMega && p.megaCand && allocResultById.get(p.id)?.status === 'READY') {
-      viewBMegaByType.set(p.atype, p.megaCand);
-    }
-  }
   const viewBMegaUids = new Set(Array.from(viewBMegaByType.values()).map((c) => c.mon.uid));
   const viewBTaken = new Set<string>(viewBMegaUids);
   const viewBEntriesByType = new Map<string, AttackerCand[]>(ctxs.map((c) => [c.atype, []]));
@@ -1075,10 +1126,23 @@ export function buildRaidTeams(
       const alloc = allocResultById.get(c.mon.uid);
       const prop = proposalsByUid.get(c.mon.uid);
       const isUpgraded = alloc?.status === 'READY' && prop && prop.atype === ctx.atype;
-      const readyNow = c.a.status === 'ready' && !c.a.evolveFirst;
+      // Ready now = current moves usable at current level (no TM, no evolution, no power-up needed).
+      const readyNow = (c.a.status === 'ready' || c.a.status === 'needs_powerup') && !c.a.evolveFirst;
       if (!readyNow && !isUpgraded) continue;
 
       const effLv = isUpgraded ? prop.upgradedLevel : c.mon.level;
+      const readyA: RaidAssessment =
+        c.a.status === 'needs_powerup'
+          ? {
+              ...c.a,
+              status: 'ready',
+              statusLabel: 'Ready (current level)',
+              dps: c.a.dpsNow,
+              basis: 'current',
+              moveset: c.a.currentMoveset,
+              tmActions: [],
+            }
+          : c.a;
       const effCand: AttackerCand = isUpgraded
         ? {
             ...c,
@@ -1086,7 +1150,12 @@ export function buildRaidTeams(
             pct: (100 * prop.upgradedScore) / (ctx.ref || 1),
             a: { ...c.a, status: 'ready', statusLabel: 'Ready (after bag fix)', dps: prop.upgradedDps, tmActions: [] },
           }
-        : c;
+        : {
+            ...c,
+            score: c.viewAScore,
+            pct: c.pctA,
+            a: readyA,
+          };
       viewBPairs.push({
         atype: ctx.atype,
         c: effCand,
@@ -1097,24 +1166,116 @@ export function buildRaidTeams(
     }
   }
   viewBPairs.sort((x, y) => y.c.pct - x.c.pct || y.c.a.dps - x.c.a.dps || y.c.mon.iv_pct - x.c.mon.iv_pct);
-  const viewBMetaByUid = new Map<string, { applied: string[]; invStatus: 'ALREADY_READY' | 'READY'; effLv: number }>();
+  const viewBMetaByUid = new Map<
+    string,
+    { applied: string[]; invStatus: 'ALREADY_READY' | 'READY'; effLv: number; weak?: boolean }
+  >();
   for (const item of viewBPairs) {
     const ctx = ctxOf.get(item.atype)!;
     const megaLocked = viewBMegaByType.has(item.atype);
-    const maxSlots = teamSize + backupSize - (megaLocked ? 1 : 0);
     const mainCap = teamSize - (megaLocked ? 1 : 0);
     const list = viewBEntriesByType.get(item.atype)!;
-    if (viewBTaken.has(item.c.mon.uid) || list.length >= maxSlots) continue;
+    if (viewBTaken.has(item.c.mon.uid) || list.length >= mainCap) continue;
     const spMap = viewBSpeciesCount.get(item.atype)!;
     const sk = speciesKey(item.c.sid);
     if ((spMap.get(sk) || 0) >= maxSameSpecies) continue;
-    if (list.length >= mainCap && item.c.pct < spareFloor) continue;
     viewBTaken.add(item.c.mon.uid);
     list.push(item.c);
     viewBMetaByUid.set(item.c.mon.uid, { applied: item.applied, invStatus: item.invStatus, effLv: item.effLv });
     spMap.set(sk, (spMap.get(sk) || 0) + 1);
   }
-  for (const ctx of ctxs) viewBEntriesByType.get(ctx.atype)!.sort(byCombat);
+
+  // View C weak fill: if fewer than 6 slots are Ready/Upgraded, include Pokémon with weak/bad current movesets,
+  // clearly flagged, instead of silently showing low DPS as full strength.
+  const weakPairs: { atype: string; c: AttackerCand; usable: boolean }[] = [];
+  for (const ctx of ctxs) {
+    for (const c of ctx.cands) {
+      if (viewBTaken.has(c.mon.uid) || !c.selfA || !c.mon.species) continue;
+      const selfUsable = (c.selfA.status === 'ready' || c.selfA.status === 'needs_powerup') && !c.selfA.evolveFirst;
+      if (selfUsable) continue;
+      if (c.selfA.currentDps <= 0 && c.selfA.currentL40Dps <= 0) continue;
+      const weakCand: AttackerCand = {
+        ...c,
+        sid: c.mon.species.speciesId,
+        a: c.selfA,
+        score: c.selfA.currentDps,
+        pct: c.selfA.currentDps,
+        primary: c.mon.raid_type === ctx.atype,
+      };
+      weakPairs.push({ atype: ctx.atype, c: weakCand, usable: false });
+    }
+  }
+  // Scan the rest of the box for any type that still has fewer than 6 View C entries.
+  for (const ctx of ctxs) {
+    const megaLocked = viewBMegaByType.has(ctx.atype);
+    const mainCap = teamSize - (megaLocked ? 1 : 0);
+    const listLen = viewBEntriesByType.get(ctx.atype)!.length;
+    if (listLen >= mainCap) continue;
+    const seenW = new Set<string>([
+      ...viewBTaken,
+      ...ctx.cands.map((c) => c.mon.uid),
+      ...weakPairs.filter((p) => p.atype === ctx.atype).map((p) => p.c.mon.uid),
+    ]);
+    for (const m of mons) {
+      if (isOutOfPlay(m) || allMegaUids.has(m.uid) || !m.species || seenW.has(m.uid)) continue;
+      const isDualMax = maxHolderUids.has(m.uid);
+      if (isDualMax && currentFastType(dex, m) !== ctx.atype) continue;
+      const a = assessRaidMon({
+        mon: m,
+        species: m.species,
+        dex,
+        cfg,
+        teamType: ctx.atype,
+        tmBag,
+        dualRoleMax: isDualMax,
+      });
+      if (!a || (a.currentDps <= 0 && a.currentL40Dps <= 0)) continue;
+      const usable = (a.status === 'ready' || a.status === 'needs_powerup') && !a.evolveFirst;
+      const aEff: RaidAssessment = usable
+        ? a.status === 'needs_powerup'
+          ? { ...a, status: 'ready', statusLabel: 'Ready (current level)', dps: a.dpsNow, basis: 'current', moveset: a.currentMoveset, tmActions: [] }
+          : a
+        : a;
+      const candC: AttackerCand = {
+        mon: m,
+        sid: m.species.speciesId,
+        a: aEff,
+        score: usable ? a.dpsNow : a.currentDps,
+        powerUpScore: a.dpsTarget,
+        viewAScore: a.dpsNow,
+        pctA: a.dpsNow,
+        selfA: a,
+        tie: a.currentDps,
+        source: 'internal',
+        pct: usable ? a.dpsNow : a.currentDps,
+        primary: m.raid_type === ctx.atype,
+        speciesPbPoints: 0,
+      };
+      weakPairs.push({ atype: ctx.atype, c: candC, usable });
+      seenW.add(m.uid);
+    }
+  }
+  weakPairs.sort(
+    (x, y) =>
+      Number(y.usable) - Number(x.usable) ||
+      y.c.a.currentDps - x.c.a.currentDps ||
+      y.c.a.currentL40Dps - x.c.a.currentL40Dps ||
+      Number(y.c.primary) - Number(x.c.primary) ||
+      y.c.mon.iv_pct - x.c.mon.iv_pct,
+  );
+  for (const { atype, c, usable } of weakPairs) {
+    const megaLocked = viewBMegaByType.has(atype);
+    const mainCap = teamSize - (megaLocked ? 1 : 0);
+    const list = viewBEntriesByType.get(atype)!;
+    if (viewBTaken.has(c.mon.uid) || list.length >= mainCap) continue;
+    const spMap = viewBSpeciesCount.get(atype)!;
+    const sk = speciesKey(c.sid);
+    if ((spMap.get(sk) || 0) >= maxSameSpecies) continue;
+    viewBTaken.add(c.mon.uid);
+    list.push(c);
+    viewBMetaByUid.set(c.mon.uid, { applied: [], invStatus: 'ALREADY_READY', effLv: c.mon.level, weak: !usable });
+    spMap.set(sk, (spMap.get(sk) || 0) + 1);
+  }
 
   // Separate after-power-up tier: moves-ready Pokémon below the target level. They are NOT ready now.
   const powerUpPairs: { atype: string; c: AttackerCand }[] = [];
@@ -1144,6 +1305,92 @@ export function buildRaidTeams(
     const sk = speciesKey(c.sid);
     if ((spMap.get(sk) || 0) >= maxSameSpecies) continue;
     powerUpTaken.add(c.mon.uid);
+    list.push(c);
+    spMap.set(sk, (spMap.get(sk) || 0) + 1);
+  }
+
+  // ======================================================================
+  // View B: theoretical LEVEL 40 ceiling using CURRENT moves only (no TM, no evolution, ignores power-up cost)
+  // ======================================================================
+  const viewBL40MegaByType = new Map(megaByType);
+  const viewBL40MegaUids = new Set(Array.from(viewBL40MegaByType.values()).map((c) => c.mon.uid));
+  const viewBL40Taken = new Set<string>(viewBL40MegaUids);
+  const viewBL40ByType = new Map<string, AttackerCand[]>(ctxs.map((c) => [c.atype, []]));
+  const viewBL40SpeciesCount = new Map<string, Map<string, number>>();
+  for (const t of RAID_USEFUL_TYPES) viewBL40SpeciesCount.set(t, new Map());
+  const viewBAllPairs: { atype: string; c: AttackerCand; l40: number }[] = [];
+  for (const ctx of ctxs) {
+    for (const c of ctx.cands) {
+      if (!c.selfA || !c.mon.species) continue;
+      if (viewBL40MegaUids.has(c.mon.uid)) continue;
+      const l40 = c.selfA.currentL40Dps;
+      if (!(l40 > 0)) continue;
+      const candB: AttackerCand = {
+        ...c,
+        sid: c.mon.species.speciesId,
+        a: c.selfA,
+        score: l40,
+        pct: l40,
+        primary: c.mon.raid_type === ctx.atype,
+      };
+      viewBAllPairs.push({ atype: ctx.atype, c: candB, l40 });
+    }
+  }
+  // Fill any type that still has fewer than 6 candidates: scan the rest of the box for a current-moves L40 score.
+  for (const ctx of ctxs) {
+    const megaLocked = viewBL40MegaByType.has(ctx.atype);
+    const cap = teamSize - (megaLocked ? 1 : 0);
+    const have = viewBAllPairs.filter((p) => p.atype === ctx.atype).length;
+    if (have >= cap) continue;
+    const seen = new Set(viewBAllPairs.filter((p) => p.atype === ctx.atype).map((p) => p.c.mon.uid));
+    for (const m of mons) {
+      if (isOutOfPlay(m) || allMegaUids.has(m.uid) || !m.species || seen.has(m.uid)) continue;
+      const isDualMax = maxHolderUids.has(m.uid);
+      if (isDualMax && currentFastType(dex, m) !== ctx.atype) continue;
+      const a = assessRaidMon({
+        mon: m,
+        species: m.species,
+        dex,
+        cfg,
+        teamType: ctx.atype,
+        tmBag,
+        dualRoleMax: isDualMax,
+      });
+      if (!a || !(a.currentL40Dps > 0)) continue;
+      const candB: AttackerCand = {
+        mon: m,
+        sid: m.species.speciesId,
+        a,
+        score: a.currentL40Dps,
+        powerUpScore: a.currentL40Dps,
+        viewAScore: a.dpsNow,
+        pctA: a.dpsNow,
+        selfA: a,
+        tie: a.currentL40Dps,
+        source: 'internal',
+        pct: a.currentL40Dps,
+        primary: m.raid_type === ctx.atype,
+        speciesPbPoints: 0,
+      };
+      viewBAllPairs.push({ atype: ctx.atype, c: candB, l40: a.currentL40Dps });
+      seen.add(m.uid);
+    }
+  }
+  viewBAllPairs.sort(
+    (x, y) =>
+      y.l40 - x.l40 ||
+      Number(y.c.primary) - Number(x.c.primary) ||
+      y.c.mon.iv_pct - x.c.mon.iv_pct,
+  );
+  for (const { atype, c } of viewBAllPairs) {
+    const megaLocked = viewBL40MegaByType.has(atype);
+    const mainCap = teamSize - (megaLocked ? 1 : 0);
+    const list = viewBL40ByType.get(atype)!;
+    if (viewBL40Taken.has(c.mon.uid) || list.length >= mainCap) continue;
+    const spMap = viewBL40SpeciesCount.get(atype)!;
+    const sk = speciesKey(c.sid);
+    if ((spMap.get(sk) || 0) >= maxSameSpecies) continue;
+    viewBL40Taken.add(c.mon.uid);
     list.push(c);
     spMap.set(sk, (spMap.get(sk) || 0) + 1);
   }
@@ -1241,18 +1488,25 @@ export function buildRaidTeams(
       });
     }
 
-    const placed = [...readyBy.get(atype)!, ...buildBy.get(atype)!];
+    // View A entries: STRICT current level + current moves only. No TM / evolution / power-up placeholders.
+    const placed = readyBy.get(atype)!;
     for (const c of placed) {
       const slotNum = entries.length + 1;
-      entries.push(raidEntryFrom(c, slotNum <= teamSize ? 'team' : 'backup', slotNum, dex));
+      entries.push(
+        raidEntryFrom(c, slotNum <= teamSize ? 'team' : 'backup', slotNum, dex, {
+          view: 'A',
+          forceReadyCurrent: true,
+        }),
+      );
     }
+    if (entries[0]?.is_mega) entries[0].view = 'A';
 
     // Underneath: Pokémon on no team that a TM would turn into an upgrade for this one. TM in the bag first is NOT
-    // considered here: the list is ordered by DPS after the fix.
+    // considered here: the list is ordered by DPS after the fix. These are SUGGESTIONS, never View A team members.
     const fixList = fixBy.get(atype)!;
-    const fixable = fixList.filter((c) => c.a.status === 'needs_tm').sort(byCombat).slice(0, 8);
+    const fixable = fixList.filter((c) => c.a.status === 'needs_tm').sort(byCombat).slice(0, 12);
     const stuck = fixList.filter((c) => c.a.status === 'blocked').sort(byCombat).slice(0, 4);
-    const fixQueue = [...fixable, ...stuck].map((c) => raidEntryFrom(c, 'backup', 0, dex));
+    const fixQueue = [...fixable, ...stuck].map((c) => raidEntryFrom(c, 'backup', 0, dex, { view: 'A' }));
 
     // View B output for this type
     const viewBMegaCand = viewBMegaByType.get(atype) ?? null;
@@ -1291,6 +1545,8 @@ export function buildRaidTeams(
         slot: 'team',
         slot_num: 1,
         is_mega: true,
+        view: 'C',
+        view_label: 'Ready',
         investment_status: viewBMegaCand && megaByType.get(atype)?.mon.uid === viewBMega.id ? 'ALREADY_READY' : 'READY',
         investment_applied:
           viewBMegaCand && megaByType.get(atype)?.mon.uid !== viewBMega.id
@@ -1299,17 +1555,40 @@ export function buildRaidTeams(
       });
     }
     const vbPlaced = viewBEntriesByType.get(atype)!;
-    let upgradesApplied = viewBMega && megaByType.get(atype)?.mon.uid !== viewBMega.id ? 1 : 0;
-    for (const c of vbPlaced) {
+    let upgradesApplied = 0;
+    const vbOrdered = [...vbPlaced].sort((x, y) => {
+      const wx = viewBMetaByUid.get(x.mon.uid)?.weak ? 1 : 0;
+      const wy = viewBMetaByUid.get(y.mon.uid)?.weak ? 1 : 0;
+      if (wx !== wy) return wx - wy;
+      return byCombat(x, y);
+    });
+    for (const c of vbOrdered) {
       const slotNum = viewBEntries.length + 1;
-      const entry = raidEntryFrom(c, slotNum <= teamSize ? 'team' : 'backup', slotNum, dex);
+      const entry = raidEntryFrom(c, slotNum <= teamSize ? 'team' : 'backup', slotNum, dex, { view: 'C' });
       const meta = viewBMetaByUid.get(c.mon.uid);
       if (meta) {
         entry.level = Math.round(meta.effLv * 10) / 10;
-        entry.investment_status = meta.invStatus;
-        if (meta.applied.length > 0) {
-          entry.investment_applied = meta.applied;
-          upgradesApplied++;
+        if (meta.weak) {
+          entry.weak_moveset = true;
+          entry.investment_status = undefined;
+          entry.view_label = 'Needs TM / weak moveset';
+          entry.status = c.a.status === 'blocked' ? 'blocked' : 'needs_tm';
+          entry.status_label = 'Needs TM / weak moveset';
+          entry.dps = Math.round(c.a.currentDps * 100) / 100;
+          entry.moveset = c.a.currentMoveset;
+          entry.dps_moveset = c.a.currentMoveset;
+          entry.dps_basis = 'current';
+          entry.tm_actions = c.a.tmActions;
+          entry.upgrade_hint = c.a.upgradeHint || undefined;
+          entry.moveset_suggested = c.a.moveset;
+          entry.moveset_note = c.a.tmActions.join(' · ') || c.a.upgradeHint;
+        } else {
+          entry.investment_status = meta.invStatus;
+          entry.view_label = meta.invStatus === 'READY' ? 'Upgraded' : 'Ready';
+          if (meta.applied.length > 0) {
+            entry.investment_applied = meta.applied;
+            upgradesApplied++;
+          }
         }
       }
       viewBEntries.push(entry);
@@ -1332,12 +1611,124 @@ export function buildRaidTeams(
         };
       });
 
+    // View B: theoretical LEVEL 40 ceiling using CURRENT moves only (no TM, no evolution, ignores power-up cost).
+    const viewBMegaCandL40 = viewBL40MegaByType.get(atype) ?? null;
+    const viewBL40Entries: RaidTeamEntry[] = [];
+    if (viewBMegaCandL40) {
+      const base = entries.find((e) => e.is_mega);
+      if (base) {
+        viewBL40Entries.push({
+          ...base,
+          view: 'B',
+          view_label: 'Mega (L40 theoretical)',
+          level: 40,
+          slot: 'team',
+          slot_num: 1,
+          is_mega: true,
+          weak_moveset: false,
+          status: 'ready',
+          status_label: 'Ready at L40',
+        });
+      }
+    }
+    const viewBEntryFrom = (c: AttackerCand, slotNum: number): RaidTeamEntry => {
+      const m = c.mon;
+      const a = c.a;
+      const usable = (a.status === 'ready' || a.status === 'needs_powerup') && !a.evolveFirst;
+      const e = raidEntryFrom(c, 'team', slotNum, dex, { view: 'B' });
+      e.name = displaySpecies(m);
+      e.level = 40;
+      e.dps = Math.round(a.currentL40Dps * 100) / 100;
+      e.dps_current = Math.round(a.currentDps * 100) / 100;
+      e.dps_target = Math.round(a.currentL40Dps * 100) / 100;
+      e.power_up_to = m.level < 40 ? 40 : undefined;
+      e.moveset = a.currentMoveset;
+      e.moveset_suggested = a.moveset;
+      e.moveset_note = a.tmActions.join(' · ') || a.upgradeHint;
+      e.dps_moveset = a.currentMoveset;
+      e.dps_basis = 'current';
+      e.status = usable ? 'ready' : a.status === 'blocked' ? 'blocked' : 'needs_tm';
+      e.status_label = usable ? 'Ready at L40' : 'Needs TM / weak moveset';
+      e.view_label = usable ? 'Ready at L40 (current moves)' : 'Needs TM / weak moveset';
+      e.weak_moveset = !usable;
+      e.tm_actions = usable ? [] : a.tmActions;
+      e.tm_in_bag = a.tmInBag;
+      e.upgrade_hint = a.upgradeHint || undefined;
+      e.evolve_to = '';
+      e.from = '';
+      e.tier = usable ? 'ready_now' : undefined;
+      e.investment_status = undefined;
+      return e;
+    };
+    for (const c of viewBL40ByType.get(atype)!) {
+      const slotNum = viewBL40Entries.length + 1;
+      if (slotNum > teamSize) break;
+      viewBL40Entries.push(viewBEntryFrom(c, slotNum));
+    }
+    const vbL40Filled = viewBL40Entries.filter((e) => e.slot === 'team').length;
+    const vbL40DpsList = viewBL40Entries.filter((e) => e.slot === 'team').map((e) => e.dps);
+    const vbL40Avg = vbL40DpsList.length
+      ? Math.round((vbL40DpsList.reduce((s, v) => s + v, 0) / vbL40DpsList.length) * 10) / 10
+      : 0;
+
+    // Future Mega/Primal candidates not yet unlocked: separate line, never a slot in any view.
+    const megaLocked = new Map<string, NonNullable<RaidTeamTypeBlock['mega_candidates_not_unlocked']>[number]>();
+    if (mega_candidate) {
+      megaLocked.set(mega_candidate.id, {
+        id: mega_candidate.id,
+        name: mega_candidate.name,
+        from: mega_candidate.from,
+        cp: mega_candidate.cp,
+        iv: mega_candidate.iv,
+        dps: mega_candidate.dps,
+        status: mega_candidate.status,
+        status_label: mega_candidate.status_label,
+        needs: mega_candidate.needs,
+      });
+    }
+    for (const p of sortedProposals) {
+      if (p.atype !== atype || !p.isMega || !p.megaCand) continue;
+      if (allocResultById.get(p.id)?.status === 'READY') continue;
+      if (megaLocked.has(p.id)) continue;
+      megaLocked.set(p.id, {
+        id: p.id,
+        name: p.megaCand.name,
+        from: p.megaCand.from,
+        cp: p.megaCand.cp,
+        iv: p.megaCand.iv,
+        dps: Math.round(p.megaCand.dps * 100) / 100,
+        status: p.megaCand.status,
+        status_label: MEGA_STATUS_LABEL[p.megaCand.status],
+        needs: megaNeedsFor(p.megaCand, dex),
+      });
+    }
+    const megaCandidatesNotUnlocked = Array.from(megaLocked.values());
+
+    const vaFilled = entries.filter((e) => e.slot === 'team').length;
+    const viewA = {
+      entries,
+      filled: vaFilled,
+      total: teamSize,
+      needs_tm_suggestions: fixQueue,
+    };
+    const viewB = {
+      entries: viewBL40Entries,
+      mega: viewBMegaCandL40 ? viewBMega : null,
+      filled: vbL40Filled,
+      total: teamSize,
+      avg_team_dps: vbL40Avg,
+      label: 'Theoretical L40, ignores current power-up cost.',
+    };
+
     const buildSpots = buildBy.get(atype)!.length;
     return {
       type: atype,
       mega,
       mega_candidate,
       entries,
+      view_a: viewA,
+      view_b: viewB,
+      mega_candidates_not_unlocked: megaCandidatesNotUnlocked,
       fix_queue: fixQueue,
       status_counts: {
         ready: readyBy.get(atype)!.length,
@@ -1351,6 +1742,9 @@ export function buildRaidTeams(
         mega: viewBMega,
         avg_team_dps: vbAvgDps,
         upgrades_applied: upgradesApplied,
+        filled: viewBEntries.filter((e) => e.slot === 'team').length,
+        total: teamSize,
+        weak_moveset_count: viewBEntries.filter((e) => e.weak_moveset).length,
         check_candidates: checkCands,
       },
     };
@@ -1383,11 +1777,14 @@ function raidEntryFrom(
   slotKind: 'team' | 'backup',
   slotNum: number,
   dex: Dex,
+  opts?: { view?: 'A' | 'B' | 'C'; forceReadyCurrent?: boolean },
 ): RaidTeamEntry {
   const m = c.mon;
   const evolveTo =
     m.species && c.sid && c.sid !== m.species.speciesId ? spName(dex, c.sid) : m.evolve_to;
   const note = c.a.tmActions.join(' · ') || c.a.upgradeHint;
+  const forceReady = Boolean(opts?.forceReadyCurrent && (c.a.status === 'needs_powerup' || c.a.status === 'ready'));
+  const displayDps = forceReady ? c.a.dpsNow : c.a.dps;
   return {
     id: m.uid,
     slot: slotKind,
@@ -1396,17 +1793,21 @@ function raidEntryFrom(
     name: evolveTo || displaySpecies(m),
     cp: m.cp,
     iv: ivStr(m),
-    dps: Math.round(c.a.dps * 100) / 100,
+    dps: Math.round(displayDps * 100) / 100,
     dps_current: Math.round((c.a.dpsNow ?? c.a.dps) * 100) / 100,
     dps_target: Math.round((c.a.dpsTarget ?? c.a.dps) * 100) / 100,
-    power_up_to:
-      c.a.powerUpTargetLevel > m.level ? Math.round(c.a.powerUpTargetLevel * 10) / 10 : undefined,
-    tier:
-      c.a.status === 'needs_powerup'
-        ? 'after_powerup'
-        : c.a.status === 'ready'
-        ? 'ready_now'
-        : undefined,
+    power_up_to: forceReady
+      ? undefined
+      : c.a.powerUpTargetLevel > m.level
+      ? Math.round(c.a.powerUpTargetLevel * 10) / 10
+      : undefined,
+    tier: forceReady
+      ? 'ready_now'
+      : c.a.status === 'needs_powerup'
+      ? 'after_powerup'
+      : c.a.status === 'ready'
+      ? 'ready_now'
+      : undefined,
     rank_score: c.score !== undefined ? Math.round(c.score * 100) / 100 : undefined,
     score_source: c.source,
     level: Math.round(m.level * 10) / 10,
@@ -1417,13 +1818,14 @@ function raidEntryFrom(
     verdict: m.verdict,
     from: evolveTo && m.species ? cleanSpeciesName(m.species.speciesName) : '',
     evolve_to: evolveTo,
-    status: c.a.status,
-    status_label: c.a.statusLabel,
+    status: forceReady ? 'ready' : c.a.status,
+    status_label: forceReady ? 'Ready (current level)' : c.a.statusLabel,
     blocker: c.a.blocker,
     tm_in_bag: c.a.tmInBag,
-    tm_actions: c.a.tmActions,
-    dps_moveset: c.a.moveset,
-    dps_basis: c.a.basis,
+    tm_actions: forceReady ? [] : c.a.tmActions,
+    dps_moveset: forceReady ? c.a.currentMoveset : c.a.moveset,
+    dps_basis: forceReady ? 'current' : c.a.basis,
+    view: opts?.view,
     upgrade_hint: c.a.upgradeHint || undefined,
     fast_lock_note: c.a.fastLockNote,
     moves_note: c.a.movesNote,
@@ -2474,6 +2876,9 @@ export function computeGradeAndDetails(
       team: rt?.entries || [],
       fix_queue: rt?.fix_queue || [],
       status_counts: rt?.status_counts,
+      view_a: rt?.view_a,
+      view_b: rt?.view_b,
+      mega_candidates_not_unlocked: rt?.mega_candidates_not_unlocked,
       after_investment: rt?.after_investment,
       mega: rt?.mega || null,
       mega_candidate: rt?.mega_candidate,
