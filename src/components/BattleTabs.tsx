@@ -264,6 +264,7 @@ export const WishlistTab: React.FC<BattleTabProps> = ({ report, onInspectId }) =
 
 const RAID_BADGE: Record<string, string> = {
   ready: 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+  needs_powerup: 'border-sky-500/30 bg-sky-500/12 text-sky-700 dark:text-sky-300',
   needs_tm: 'border-amber-500/30 bg-amber-500/12 text-amber-700 dark:text-amber-300',
   blocked: 'border-rose-500/30 bg-rose-500/12 text-rose-700 dark:text-rose-300',
 };
@@ -622,6 +623,38 @@ export const RaidTab: React.FC<BattleTabProps> = ({ report, onInspectId }) => {
                             <span className="shrink-0 text-[10px]">{chk.reason}</span>
                           </div>
                         ))}
+                      </div>
+                    )}
+
+                    {!isViewB && (x.after_powerup?.length ?? 0) > 0 && (
+                      <div className="mt-2 border-t border-dashed border-sky-500/30 pt-2 text-xs">
+                        <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-sky-600 dark:text-sky-400">
+                          After power-up · not ready now ({x.after_powerup!.length})
+                        </div>
+                        <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                          {x.after_powerup!.map((m) => (
+                            <div key={m.id} className="py-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => onInspectId(m.id)}
+                                  className="truncate text-left font-medium text-slate-700 hover:text-teal-600 dark:text-slate-300 dark:hover:text-teal-400"
+                                >
+                                  {m.name}
+                                </button>
+                                <span className="shrink-0 font-mono tabular-nums text-sky-700 dark:text-sky-300">
+                                  {m.dps} dps at L{m.power_up_to ?? 40}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-500">
+                                CP {formatNum(m.cp)} · L{m.level} · IV {m.iv} · {m.moveset}
+                                {m.dps_current !== undefined && (
+                                  <span className="font-mono"> · now {m.dps_current} dps</span>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
                       </div>
                     )}
 

@@ -8,7 +8,8 @@ import {
   Search,
 } from 'lucide-react';
 import { serializeReportCsv } from '../engine/teamsAndGrade';
-import { buildMergedConfig } from '../engine/defaultConfig';
+import { BASE_CUPS, buildMergedConfig } from '../engine/defaultConfig';
+import { getActiveSeasonCupKeys } from '../engine/cupDefinitions';
 import type { UserConfigInput } from '../engine/sorterEngine';
 import type {
   ReportJson,
@@ -851,11 +852,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const raidCfg = (userCfg.raid as Record<string, unknown> | undefined) || {};
   const maxCfg = (userCfg.max_battle as Record<string, unknown> | undefined) || {};
 
-  const [leagues, setLeagues] = useState<string[]>(
-    (eff.pvp?.leagues || ['1500', '2500', '10000']).map(String),
-  );
+  const [leagues, setLeagues] = useState<string[]>(['1500']);
   const [cups, setCups] = useState<string[]>(
-    (eff.pvp?.cups ?? ['little', 'fantasy']).map(String),
+    (eff.pvp?.cups ?? getActiveSeasonCupKeys()).map(String).filter((c) => c in BASE_CUPS),
   );
   const [protectIv, setProtectIv] = useState<number>(Number(eff.protect_iv_pct));
   const [ivProtectMax, setIvProtectMax] = useState<number>(Number(eff.iv_protect_max_per_species ?? 1));
@@ -910,13 +909,18 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
   const availableLeagues: { id: string; label: string }[] = [
     { id: '1500', label: 'Great (1500)' },
-    { id: '2500', label: 'Ultra (2500)' },
-    { id: '10000', label: 'Master (Open)' },
   ];
-  const availableCups: { id: string; label: string }[] = [
-    { id: 'little', label: 'Little Cup (500)' },
-    { id: 'fantasy', label: 'Fantasy Cup (1500)' },
-  ];
+  const availableCups: { id: string; label: string }[] = Object.values(BASE_CUPS)
+    .map((def) => ({
+      id: def.key,
+      label: `${def.title} (${def.cap}) · ${def.active_this_season ? 'active' : 'inactive'}`,
+    }))
+    .sort(
+      (a, b) =>
+        Number(Boolean(BASE_CUPS[b.id]?.active_this_season)) -
+          Number(Boolean(BASE_CUPS[a.id]?.active_this_season)) ||
+        a.label.localeCompare(b.label),
+    );
 
   const toggleLeague = (id: string) => {
     if (id === '1500') return; // Great League is always on: the engine falls back to it when nothing is selected
@@ -978,7 +982,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     protect_iv_trophy_pct: ivTrophyPct,
     power_level_floor: powerLevelFloor,
     keep_copies: keepCopies,
-    pvp: { ...pvpCfg, leagues: Array.from(new Set(['1500', ...leagues])), cups },
+    pvp: { ...pvpCfg, leagues: ['1500'], cups: cups.filter((c) => c in BASE_CUPS) },
     raid: { ...raidCfg, min_iv_pct: raidMinIv, min_atk_iv: raidMinAtk },
     max_battle: { ...maxCfg, respect_current_fast_move: respectFast },
   });

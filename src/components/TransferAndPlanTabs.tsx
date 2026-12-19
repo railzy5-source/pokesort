@@ -1934,7 +1934,7 @@ interface PowerTabProps {
 }
 
 export const PowerTab: React.FC<PowerTabProps> = ({ report, onInspectId }) => {
-  const [sub, setSub] = useState<'ml' | 'ul' | 'gl' | 'dn'>('ml');
+  const [sub, setSub] = useState<'gl' | 'dn'>('gl');
   const [powerSort, setPowerSort] = useState<'default' | 'iv_rank' | 'dust' | 'cp' | 'species'>('default');
   const [powerDir, setPowerDir] = useState<SortDir>('asc');
   const p = report.priority;
@@ -1943,12 +1943,8 @@ export const PowerTab: React.FC<PowerTabProps> = ({ report, onInspectId }) => {
     () => p.gl ?? p.glul.filter((r) => !/ultra/i.test(r.league || r.tag || '')),
     [p],
   );
-  const ulList = useMemo(
-    () => p.ul ?? p.glul.filter((r) => /ultra/i.test(r.league || r.tag || '')),
-    [p],
-  );
   const rows = useMemo(() => {
-    const source = sub === 'gl' ? glList : sub === 'ul' ? ulList : p[sub] || [];
+    const source = sub === 'gl' ? glList : p.dn || [];
     const raw = source.slice(0, 60);
     if (powerSort === 'default') return powerDir === 'asc' ? raw : [...raw].reverse();
     const mul = powerDir === 'asc' ? 1 : -1;
@@ -1958,10 +1954,8 @@ export const PowerTab: React.FC<PowerTabProps> = ({ report, onInspectId }) => {
       if (powerSort === 'cp') return (a.cp - b.cp) * mul;
       return a.species.localeCompare(b.species) * mul;
     });
-  }, [p, glList, ulList, sub, powerSort, powerDir]);
-  const tabs: { k: 'ml' | 'ul' | 'gl' | 'dn'; label: string }[] = [
-    { k: 'ml', label: `Master League (${p.ml.length})` },
-    { k: 'ul', label: `Ultra League (${ulList.length})` },
+  }, [p, glList, sub, powerSort, powerDir]);
+  const tabs: { k: 'gl' | 'dn'; label: string }[] = [
     { k: 'gl', label: `Great League (${glList.length})` },
     { k: 'dn', label: `Do Not Invest (${p.dn.length})` },
   ];
@@ -1973,7 +1967,7 @@ export const PowerTab: React.FC<PowerTabProps> = ({ report, onInspectId }) => {
           PvP Power-Up Priority
         </h1>
         <p className="mt-0.5 text-sm text-slate-600 dark:text-slate-400">
-          Ordered by combined Species Meta Rank, PvP IV Rank, Moveset Readiness &amp; Dust/XL cost across Great, Ultra, and Master League.
+          Ordered by combined Species Meta Rank, PvP IV Rank, Moveset Readiness &amp; Dust/XL cost for Great League and active cups.
         </p>
       </div>
 
