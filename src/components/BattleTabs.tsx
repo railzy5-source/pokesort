@@ -300,7 +300,7 @@ const RaidEntryNotes: React.FC<{ m: RaidTeamEntry }> = ({ m }) => {
 
 export const RaidTab: React.FC<BattleTabProps> = ({ report, onInspectId }) => {
   const [filter, setFilter] = useState<'all' | 'attention'>('all');
-  const [viewMode, setViewMode] = useState<'now' | 'after_investment'>('now');
+  const [viewMode, setViewMode] = useState<'A' | 'B' | 'C'>('A');
   const [showPlace, setShowPlace] = useState(false);
 
   const sections = report.grade?.sections?.raid || [];
@@ -316,9 +316,11 @@ export const RaidTab: React.FC<BattleTabProps> = ({ report, onInspectId }) => {
             Raid Attacker Squads
           </h1>
           <p className="mt-0.5 text-sm text-slate-600 dark:text-slate-400">
-            {viewMode === 'now'
-              ? 'View A (As they are now): ready-first, one team per Pokémon, ordered by DPS with optional TM fixes listed underneath.'
-              : 'View B (After affordable investments): simulated lineup after applying proven affordable TMs, evolutions, and power-ups from your bag queue.'}
+            {viewMode === 'A'
+              ? 'View A — Best team RIGHT NOW (strict): current level and current moves only. No TMs, evolutions or power-ups. Needs-TM Pokémon are suggestions, not team members.'
+              : viewMode === 'B'
+              ? 'View B — Best team at LEVEL 40 (theoretical L40, ignores current power-up cost). Current moves only; bad movesets are marked Needs TM.'
+              : 'View C — Best team AFTER AFFORDABLE INVESTMENTS: applies only affordable TMs, evolutions and power-ups from your bag queue. Weak movesets are flagged Needs TM / weak moveset.'}
           </p>
         </div>
 
@@ -326,25 +328,36 @@ export const RaidTab: React.FC<BattleTabProps> = ({ report, onInspectId }) => {
           <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-900">
             <button
               type="button"
-              onClick={() => setViewMode('now')}
+              onClick={() => setViewMode('A')}
               className={`whitespace-nowrap shrink-0 rounded-md px-3 py-1 text-xs font-semibold transition ${
-                viewMode === 'now'
+                viewMode === 'A'
                   ? 'bg-white text-slate-900 shadow-sm dark:bg-[#0F1B28] dark:text-slate-100'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
               }`}
             >
-              View A: As Now
+              View A: Right Now
             </button>
             <button
               type="button"
-              onClick={() => setViewMode('after_investment')}
+              onClick={() => setViewMode('B')}
               className={`whitespace-nowrap shrink-0 rounded-md px-3 py-1 text-xs font-semibold transition ${
-                viewMode === 'after_investment'
+                viewMode === 'B'
                   ? 'bg-white text-slate-900 shadow-sm dark:bg-[#0F1B28] dark:text-slate-100'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
               }`}
             >
-              View B: After Investments
+              View B: L40 Theoretical
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('C')}
+              className={`whitespace-nowrap shrink-0 rounded-md px-3 py-1 text-xs font-semibold transition ${
+                viewMode === 'C'
+                  ? 'bg-white text-slate-900 shadow-sm dark:bg-[#0F1B28] dark:text-slate-100'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              View C: After Investments
             </button>
           </div>
 
@@ -409,10 +422,16 @@ export const RaidTab: React.FC<BattleTabProps> = ({ report, onInspectId }) => {
 
       <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
         {filtered.map((x) => {
-          const isViewB = viewMode === 'after_investment' && Boolean(x.after_investment);
-          const displayEntries = isViewB ? x.after_investment!.entries : x.team;
-          const displayAvgDps = isViewB ? x.after_investment!.avg_team_dps : x.avg_team_dps;
+          const isViewB = viewMode === 'C' && Boolean(x.after_investment);
+          const isViewL40 = viewMode === 'B' && Boolean(x.view_b);
+          const displayEntries = isViewB ? x.after_investment!.entries : isViewL40 ? x.view_b!.entries : x.team;
+          const displayAvgDps = isViewB ? x.after_investment!.avg_team_dps : isViewL40 ? x.view_b!.avg_team_dps : x.avg_team_dps;
           const dpsDelta = isViewB ? Math.round((displayAvgDps - x.avg_team_dps) * 10) / 10 : 0;
+          const filled = isViewL40
+            ? x.view_b!.filled
+            : isViewB
+            ? x.after_investment!.filled ?? 0
+            : x.view_a?.filled ?? x.team.filter((m) => m.slot === 'team').length;
 
           return (
             <div
@@ -447,8 +466,10 @@ export const RaidTab: React.FC<BattleTabProps> = ({ report, onInspectId }) => {
               <div className="mt-1 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                 <span>
                   {isViewB
-                    ? `${x.after_investment!.upgrades_applied} upgrade${x.after_investment!.upgrades_applied === 1 ? '' : 's'} applied`
-                    : `${x.usable} L25+ in box (min 3) · ${x.strength_pct}% of ${x.top_species}`}
+                    ? `${filled}/6 filled · ${x.after_investment!.upgrades_applied} upgrade${x.after_investment!.upgrades_applied === 1 ? '' : 's'} applied${(x.after_investment!.weak_moveset_count ?? 0) > 0 ? ` · ${x.after_investment!.weak_moveset_count} weak moveset` : ''}`
+                    : isViewL40
+                    ? `${filled}/6 filled · ${x.view_b?.label || 'Theoretical L40, ignores current power-up cost.'}`
+                    : `${filled}/6 filled · ${x.usable} L25+ in box (min 3) · ${x.strength_pct}% of ${x.top_species}`}
                 </span>
                 <span className="font-mono font-semibold tabular-nums text-slate-700 dark:text-slate-300">
                   Avg {displayAvgDps} dps
@@ -480,15 +501,33 @@ export const RaidTab: React.FC<BattleTabProps> = ({ report, onInspectId }) => {
                           : `No Mega/Primal owned for ${x.type}: 6 non-Mega attackers`}
                       </div>
                     )}
-                    {!hasMegaInTeam && x.mega_candidate && (
-                      <div className="mt-1 rounded-lg border border-dashed border-amber-500/40 bg-amber-500/5 px-2.5 py-1.5 text-[11px] text-slate-600 dark:text-slate-300">
-                        <span className="font-semibold">Mega investment, not on the team:</span> {x.mega_candidate.name} (from your{' '}
-                        {x.mega_candidate.from}, {x.mega_candidate.iv}, CP {x.mega_candidate.cp}).{' '}
-                        <span className="font-semibold">{x.mega_candidate.status_label}.</span>{' '}
-                        {x.mega_candidate.needs.length > 0 && <>Needs: {x.mega_candidate.needs.join(', then ')}. </>}
-                        Mega Energy needed: unknown (not in your export).
-                      </div>
-                    )}
+                    {!hasMegaInTeam && (() => {
+                      const locked = x.mega_candidates_not_unlocked ||
+                        (x.mega_candidate
+                          ? [{
+                              id: x.mega_candidate.id,
+                              name: x.mega_candidate.name,
+                              from: x.mega_candidate.from,
+                              cp: x.mega_candidate.cp,
+                              iv: x.mega_candidate.iv,
+                              status_label: x.mega_candidate.status_label,
+                              needs: x.mega_candidate.needs,
+                            }]
+                          : []);
+                      if (locked.length === 0) return null;
+                      return (
+                        <div className="mt-1 rounded-lg border border-dashed border-amber-500/40 bg-amber-500/5 px-2.5 py-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                          <span className="font-semibold">Mega/Primal candidates not yet unlocked (not a team slot):</span>{' '}
+                          {locked.map((c) => (
+                            <span key={c.id}>
+                              {c.name} (from your {c.from}, {c.iv}, CP {c.cp}) — {c.status_label}
+                              {c.needs.length > 0 ? `; needs: ${c.needs.join(', then ')}` : ''}.{' '}
+                            </span>
+                          ))}
+                          Mega Energy needed: unknown (not in your export).
+                        </div>
+                      );
+                    })()}
 
                     <div className="mt-3 divide-y divide-slate-100 border-t border-slate-100 pt-1 text-xs dark:divide-slate-800 dark:border-slate-800">
                       {activeTeam.map((m, idx) => {
@@ -529,9 +568,15 @@ export const RaidTab: React.FC<BattleTabProps> = ({ report, onInspectId }) => {
                                     · Mega
                                   </span>
                                 )}
-                                {m.investment_status === 'READY' && (
-                                  <span className="text-[10px] font-semibold text-teal-700 dark:text-teal-300">
-                                    · Upgraded
+                                {(m.view_label || (m.investment_status === 'READY' ? 'Upgraded' : undefined)) && (
+                                  <span
+                                    className={`text-[10px] font-semibold ${
+                                      m.weak_moveset
+                                        ? 'text-amber-700 dark:text-amber-300'
+                                        : 'text-teal-700 dark:text-teal-300'
+                                    }`}
+                                  >
+                                    · {m.view_label || 'Upgraded'}
                                   </span>
                                 )}
                               </div>
@@ -551,7 +596,7 @@ export const RaidTab: React.FC<BattleTabProps> = ({ report, onInspectId }) => {
                                   Applied: {m.investment_applied.join(' · ')}
                                 </div>
                               )}
-                              {!isViewB && <RaidEntryNotes m={m} />}
+                              {(!isViewB || m.weak_moveset) && <RaidEntryNotes m={m} />}
                             </div>
                             <div className="shrink-0 text-right font-mono font-semibold tabular-nums text-slate-700 dark:text-slate-300">
                               {m.dps} dps
@@ -594,7 +639,7 @@ export const RaidTab: React.FC<BattleTabProps> = ({ report, onInspectId }) => {
                                   </span>{' '}
                                   · L{m.level} · IV {m.iv} · {m.moveset}
                                 </div>
-                                {!isViewB && <RaidEntryNotes m={m} />}
+                                {(!isViewB || m.weak_moveset) && <RaidEntryNotes m={m} />}
                               </div>
                               <div className="shrink-0 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
                                 {m.dps} dps
@@ -658,10 +703,10 @@ export const RaidTab: React.FC<BattleTabProps> = ({ report, onInspectId }) => {
                       </div>
                     )}
 
-                    {!isViewB && (x.fix_queue?.length ?? 0) > 0 && (
+                    {viewMode === 'A' && (x.fix_queue?.length ?? 0) > 0 && (
                       <details className="mt-2 border-t border-dashed border-slate-200 pt-2 text-xs dark:border-slate-700/80">
                         <summary className="cursor-pointer text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                          Could improve this team with a TM · on no other team ({x.fix_queue!.length})
+                          Needs-TM suggestions · not team members ({x.fix_queue!.length})
                         </summary>
                         <div className="mt-1 divide-y divide-slate-100 dark:divide-slate-800/80">
                           {x.fix_queue!.map((m) => (
