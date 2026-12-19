@@ -359,7 +359,6 @@ export function buildOfflineFallbackData(): RemoteGameData {
   const r1500 = mkRank(plain, 'great');
   const r2500 = mkRank(plain, 'ultra');
   const r10000 = mkRank(plain, 'master');
-  const r500 = mkRank(plain, 'little');
   const fantasyTypes = new Set(['dragon', 'steel', 'fairy']);
   const rFantasy = r1500.filter((r) => {
     const sp = allSidsByKey.get(r.speciesId);
@@ -412,11 +411,9 @@ export function buildOfflineFallbackData(): RemoteGameData {
       10000: r10000.slice(0, 40),
     },
     cupRanks: {
-      little: r500,
       fantasy: rFantasy,
     },
     cupGroups: {
-      little: r500.slice(0, 30),
       fantasy: rFantasy.slice(0, 30),
     },
     pveMoves,

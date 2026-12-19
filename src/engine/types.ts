@@ -452,13 +452,72 @@ export interface RemoteGameData {
   sourceLabel: string;
 }
 
+export type CupThemeRule =
+  | 'catch_season'
+  | 'middle_evolution'
+  | 'dex_range'
+  | 'color_red_pink'
+  | 'single_type_only'
+  | 'none';
+
 export interface CupDef {
+  key: string;
   title: string;
+  name: string;
   cap: number;
-  rule_kind: 'first_stage' | 'types';
+  cp_cap: number;
+  rule_kind: 'first_stage' | 'types' | 'rules';
   exclude_sids: Set<string>;
   include_types?: Set<string>;
+  allowed_types: string[];
+  banned_types: string[];
+  banned_species: string[];
+  mega_allowed: boolean;
+  theme_rule: CupThemeRule;
+  dex_min?: number;
+  dex_max?: number;
+  dex_region?: 'hisui';
+  ban_top_open_gl?: number;
+  active_this_season: boolean;
+  core_league_only?: boolean;
+  placeholder?: boolean;
+  season_start_ms?: number | null;
+  season_end_ms?: number | null;
+  notes?: string;
   file: string;
+}
+
+export interface CupCandidateRow {
+  id: string;
+  species: string;
+  sid: string;
+  dex: number;
+  form: string;
+  iv: string;
+  cp: number;
+  level: number;
+  moveset: string;
+  reason: string;
+}
+
+export interface CupReportEntry {
+  key: string;
+  name: string;
+  cp_cap: number;
+  active_this_season: boolean;
+  active: boolean;
+  mega_allowed: boolean;
+  theme_rule: CupThemeRule;
+  allowed_types: string[];
+  banned_types: string[];
+  banned_species: string[];
+  resolved_banned_species: string[];
+  evaluable: boolean;
+  missing_fields: string[];
+  notes: string[];
+  evaluated_count: number;
+  candidate_count: number;
+  candidates: CupCandidateRow[];
 }
 
 export interface PvpEntry {
@@ -578,6 +637,8 @@ export interface MonModel {
   raid_sid: string | null;
   raid_rank: number | null;
   raid_dps: number;
+  /** Raid eDPS at the power-up target level (L40 by default), used for build eligibility and comparisons. */
+  raid_dps_target: number;
   raid_reject: string;
   raid_reserve: boolean;
   max_type: string | null;
@@ -855,6 +916,14 @@ export interface RaidTeamEntry {
   score_source?: 'pokebattler' | 'internal';
   /** Stage 4: real current moveset DPS on this specimen (0 if unevolved or off-type fast/unreadable). */
   current_dps?: number;
+  /** DPS of this entry's moveset at the Pokémon's current level. */
+  dps_current?: number;
+  /** DPS of this entry's moveset at the power-up target level (L40 by default). */
+  dps_target?: number;
+  /** Level needed for the after-power-up tier. */
+  power_up_to?: number;
+  /** Ready now at current level, or only after powering up. */
+  tier?: 'ready_now' | 'after_powerup';
   /** Stage 4: best attainable DPS including Elite moves at current level. */
   best_attainable_dps?: number;
   /** Stage 4: best DPS using regular TMs only (no Elite TM). */
@@ -873,7 +942,7 @@ export interface RaidTeamEntry {
   investment_applied?: string[];
 }
 
-export type RaidEntryStatus = 'ready' | 'needs_tm' | 'blocked';
+export type RaidEntryStatus = 'ready' | 'needs_powerup' | 'needs_tm' | 'blocked';
 export type RaidBlocker =
   | 'needs_elite_tm'
   | 'frustration'
@@ -912,7 +981,9 @@ export interface RaidTeamTypeBlock {
   /** Owned Pokémon that are NOT in the slots but would be worth a TM / event / purify (best first). */
   fix_queue?: RaidTeamEntry[];
   /** Counts used for the status header. */
-  status_counts?: { ready: number; needs_tm: number; blocked: number };
+  status_counts?: { ready: number; needs_tm: number; blocked: number; needs_powerup?: number };
+  /** Moves-ready Pokémon below the power-up target, shown as a separate tier (not Ready now). */
+  after_powerup?: RaidTeamEntry[];
   /** Stage 4 View B: resource-limited lineup after sequential affordable investments (allocateQueue). */
   after_investment?: {
     entries: RaidTeamEntry[];
@@ -2090,11 +2161,18 @@ export interface ReportJson {
     rows: ShowcaseRow[];
     best_per_species: ShowcaseRow[];
   };
+  cups: CupReportEntry[];
   settings: {
     leagues: string[];
     cups: string[];
     available_leagues: { id: string; name: string; cap: number }[];
-    available_cups: { key: string; name: string }[];
+    available_cups: {
+      key: string;
+      name: string;
+      active_this_season: boolean;
+      mega_allowed: boolean;
+      theme_rule: CupThemeRule;
+    }[];
     user_cfg: Record<string, unknown>;
   };
   briefing?: BriefingData;

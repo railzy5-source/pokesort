@@ -221,7 +221,7 @@ export function computeValueBasedPriority(params: {
     if (m && sp) {
       const targetLv = r.power_up_to ?? Math.max(m.level, pveTargetLv);
       const aTarget = assessRaidMon({ mon: m, species: sp, dex, cfg, teamType: ty, tmBag });
-      const baseDps40 = aTarget?.dps ?? m.raid_dps;
+      const baseDps40 = aTarget?.dpsTarget ?? m.raid_dps_target ?? m.raid_dps;
       targetDps = baseDps40 * (cpmAt(targetLv) / cpmAt(40));
       currentDps = m.species ? specimenCurrentRaidDps(m, m.species, dex, cfg, ty, m.level, m.is_shadow) : 0;
     }
@@ -566,7 +566,7 @@ export function buildRoleInvestmentAdvisor(params: {
       evolveTo: string;
       tmActions: string[];
       needsElite: boolean;
-      status: 'ready' | 'needs_tm' | 'blocked';
+      status: 'ready' | 'needs_powerup' | 'needs_tm' | 'blocked';
       bundle: CostBundle;
       alloc: AllocationResult | null;
       sameSpeciesBetterOwned: boolean;
@@ -585,7 +585,7 @@ export function buildRoleInvestmentAdvisor(params: {
         if (!a || a.dps <= 0) continue;
         const targetLv = Math.max(m.level, pveTargetLv);
         const curDps = m.species ? specimenCurrentRaidDps(m, m.species, dex, cfg, atype, m.level, m.is_shadow) : 0;
-        const bestDps = Math.round(a.dps * (cpmAt(targetLv) / cpmAt(40)) * 100) / 100;
+        const bestDps = Math.round((a.dpsTarget ?? a.dps) * (cpmAt(targetLv) / cpmAt(40)) * 100) / 100;
         const evolveTo = m.species && d !== m.species.speciesId ? cleanSpeciesName(targetSp.speciesName) : '';
         const costs = buildRowCosts({ ...m, evolve_to_sid: evolveTo ? d : null, power_up_to: targetLv > m.level ? targetLv : null }, dex.byId);
         const rep = reportById.get(m.uid);
@@ -623,7 +623,14 @@ export function buildRoleInvestmentAdvisor(params: {
             cost_xl: 0,
             cost_estimated: false,
             needs_typed: tmTyped,
-            build_status: a.status === 'ready' ? 'Ready' : a.blocker === 'needs_elite_tm' ? 'Needs Elite TM' : 'Needs TM',
+            build_status:
+              a.status === 'ready'
+                ? 'Ready'
+                : a.status === 'needs_powerup'
+                ? 'Needs power-up'
+                : a.blocker === 'needs_elite_tm'
+                ? 'Needs Elite TM'
+                : 'Needs TM',
           },
           dex,
         );

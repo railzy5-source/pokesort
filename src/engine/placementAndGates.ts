@@ -1,4 +1,5 @@
 import {
+  BASE_CUPS as U_BASE_CUPS,
   cleanSpeciesName,
   CROWNED_MAX_OVERRIDE,
   GMAX_MOVE_POWER,
@@ -16,7 +17,7 @@ import {
   isCuratedMega,
   resolveActiveCuratedMegaSids,
 } from './megaCurated';
-import { bestPvpLevel, computeCp, CPM } from './cpmTable';
+import { bestPvpLevel, computeCp, CPM, cpmForLevel } from './cpmTable';
 import {
   boostTypesFor,
   ingameSearch,
@@ -495,15 +496,15 @@ export function assignTypes(
         } else {
           const sh = Boolean(m.is_shadow && preferSh);
           const evolvedMult = d === m.species.speciesId ? 1.04 : 1.0;
-          const levelMult = m.level >= 25 ? 1.03 : m.level < 15 ? 0.96 : 1.0;
+          // Raid placement uses current-level DPS so Pokémon that are ready now outrank low-level
+          // after-power-up candidates. Max placement keeps its existing formula above.
           score =
             atkStat *
-            CPM[40.0] *
+            cpmForLevel(m.level) *
             (sh ? shBonus : 1.0) *
             coeff *
             raidBulk(target.baseStats, m.d, m.s, sh, bw) *
-            evolvedMult *
-            levelMult;
+            evolvedMult;
         }
 
         const ref = refByType.get(t) || 1;
@@ -636,7 +637,9 @@ export function assignTypes(
         m.raid_type = chosenEdge.type;
         m.raid_sid = chosenEdge.sid;
         m.raid_rank = chosenEdge.rank;
-        m.raid_dps = Math.round((estimatedRaidDps(m, dex) ?? 0) * 100) / 100;
+        const raidTargetLv = Math.max(m.level, pveTargetLevel(m, cfg));
+        m.raid_dps = Math.round((estimatedRaidDps(m, dex, undefined, undefined, m.level) ?? 0) * 100) / 100;
+        m.raid_dps_target = Math.round((estimatedRaidDps(m, dex, undefined, undefined, raidTargetLv) ?? 0) * 100) / 100;
       }
 
       if (chosenEdge.type !== c.greedyType) {
@@ -702,7 +705,7 @@ export function applyRaidGate(
       ? minAtkSh
       : minAtk;
     const ref = refDps(dex, dex.raidRankings, m.raid_type, true);
-    const raidPct = ref > 0 ? (100 * m.raid_dps) / ref : 0;
+    const raidPct = ref > 0 ? (100 * (m.raid_dps_target || m.raid_dps)) / ref : 0;
 
     let reject = '';
     if (m.iv_pct < reqIv) {
@@ -731,7 +734,7 @@ export function applyRaidGate(
   if (reserveMaxPerType > 0) {
     for (const [t, arr] of rejectedByType.entries()) {
       if (!covState.gapTypes.has(t)) continue;
-      arr.sort((a, b) => b.raid_dps - a.raid_dps || b.iv_pct - a.iv_pct);
+      arr.sort((a, b) => (b.raid_dps_target || b.raid_dps) - (a.raid_dps_target || a.raid_dps) || b.iv_pct - a.iv_pct);
       for (let i = 0; i < Math.min(reserveMaxPerType, arr.length); i++) {
         arr[i].raid_reserve = true;
         getAux(auxMap, arr[i]).raid_reserve_msg = `held as ${t} gap reserve`;
@@ -928,6 +931,13 @@ export function classifyMons(
   pvpBag?: { eliteFast?: number; eliteCharged?: number },
   guaranteedLuckyRemaining: number | null = null,
 ): void {
+  // Only Great League and supported cups are active PvP formats. Ignore legacy caps/cups
+  // even when a caller still passes them directly.
+  caps = caps.filter((c) => c === 1500);
+  if (caps.length === 0) caps = [1500];
+  cups = Object.fromEntries(
+    Object.entries(cups).filter(([k]) => Boolean(U_BASE_CUPS[k])),
+  ) as Record<string, CupDef>;
   const protectIvPct = Number(cfg.protect_iv_pct ?? 92);
   const ivProtectMaxPerSp = Number(cfg.iv_protect_max_per_species ?? 2);
   const masterMinIvPct = Number(cfg.pvp?.master_min_iv_pct ?? 93);
@@ -1277,7 +1287,12 @@ export function classifyMons(
     // Protect top PvP IV spreads when enabled (was always-on hard protection).
     if (cfg.protect_top_pvp_iv !== false) {
       const protectTopPvpRank = Number(cfg.protect_top_pvp_iv_rank ?? 10);
-      const stdPvpCaps = Array.from(new Set([...caps.filter((c) => c < 10000), 1500, 2500]));
+      const protectLeagues = new Set(
+        (cfg.protect_top_pvp_iv_leagues ?? caps.map(String)).map(String),
+      );
+      const stdPvpCaps = Array.from(new Set([...caps.filter((c) => c < 10000), 1500])).filter((c) =>
+        protectLeagues.has(String(c)),
+      );
       let hasRank1Pvp = false;
       let bestTopPvpRank: number | null = null;
       for (const d of desc) {
@@ -1565,7 +1580,7 @@ export function classifyMons(
   for (const m of mons) {
     const aux = getAux(auxMap, m);
     const rRef = m.raid_type ? refDps(dex, dex.raidRankings, m.raid_type, true) : 1;
-    const rPct = rRef > 0 ? (100 * m.raid_dps) / rRef : 0;
+    const rPct = rRef > 0 ? (100 * (m.raid_dps_target || m.raid_dps)) / rRef : 0;
     const willKeep =
       Boolean(m.best_pvp && allowedPvpUids.has(m.uid)) ||
       Boolean(aux.mega_home && m.mega_sid) ||
@@ -1621,7 +1636,7 @@ export function classifyMons(
     const hasGym = Boolean(m.gym_score > 0 && !m.gym_reject);
 
     const raidRef = m.raid_type ? refDps(dex, dex.raidRankings, m.raid_type, true) : 1;
-    const raidPct = raidRef > 0 ? (100 * m.raid_dps) / raidRef : 0;
+    const raidPct = raidRef > 0 ? (100 * (m.raid_dps_target || m.raid_dps)) / raidRef : 0;
 
     if (manualTransferIds.has(m.uid)) {
       m.verdict = 'TRANSFER';

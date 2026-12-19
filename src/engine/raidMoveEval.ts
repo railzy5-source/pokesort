@@ -19,7 +19,7 @@
  *   - A second Charged Attack IS usable in raids, so a Shadow with Frustration in slot 1 and a good move in
  *     slot 2 is a perfectly fine attacker.
  */
-import { CPM } from './cpmTable';
+import { CPM, cpmForLevel } from './cpmTable';
 import { isCrownedForm } from './pgsParser';
 import {
   moveLabel,
@@ -99,6 +99,14 @@ export interface RaidAssessment {
   chargedTmOptional: boolean;
   /** Stage 4: true when the specimen must evolve into the target species first. */
   evolveFirst: boolean;
+  /** True when the moves are ready but the specimen is below the power-up target level. */
+  needsPowerUp: boolean;
+  /** Target level used for after-power-up DPS (L40 by default, or the specimen's current level if higher). */
+  powerUpTargetLevel: number;
+  /** DPS of the chosen plan at the specimen's current level. */
+  dpsNow: number;
+  /** DPS of the chosen plan at the power-up target level. */
+  dpsTarget: number;
   /** Which TM slots this recommendation uses (if status === 'needs_tm'). */
   needsFastTm?: boolean;
   needsChargedTm?: boolean;
@@ -300,6 +308,17 @@ export function assessRaidMon(args: AssessArgs): RaidAssessment | null {
   );
   const chargedById = new Map<string, PrepCharged>(prepped.chargeds.map((c) => [up(c.moveId), c]));
 
+  const isMega = Boolean(args.isMega);
+  const configuredTarget = Math.max(
+    Number(rc.power_level ?? 40),
+    Number(cfg.coverage?.build_target_level ?? 0),
+  );
+  const powerUpTargetLevel = isMega ? 40 : Math.max(mon.level, configuredTarget);
+  const needsPowerUp = !isMega && mon.level + 0.05 < powerUpTargetLevel;
+  const cpmNow = isMega ? CPM[40.0] : cpmForLevel(mon.level);
+  const cpmTarget = isMega ? CPM[40.0] : cpmForLevel(powerUpTargetLevel);
+  const nowScale = cpmNow / CPM[40.0];
+  const targetScale = cpmTarget / CPM[40.0];
   const atk = (sp.baseStats.atk + mon.a) * CPM[40.0] * (sh ? Number(rc.shadow_dps_bonus ?? 1.2) : 1.0);
   const bulk = raidBulk(sp.baseStats, mon.d, mon.s, sh, bw);
   const dpsOf = (fm: PrepFast, cm: PrepCharged) =>
@@ -342,6 +361,7 @@ export function assessRaidMon(args: AssessArgs): RaidAssessment | null {
       }
     }
   }
+  pbMovesetDps *= nowScale;
 
   // ---- Enumerate every (fast, charged) pair worth considering ----------------------------------------
   const plans: Plan[] = [];
@@ -479,17 +499,17 @@ export function assessRaidMon(args: AssessArgs): RaidAssessment | null {
     );
   };
 
-  // Compute Stage 4 per-specimen DPS breakdown (at L40 for consistent moveset comparisons)
+  // Compute Stage 4 per-specimen DPS breakdown at the specimen's CURRENT level.
   let currentDps = 0;
   if (!evolveFirst && !unreadable && knownFast) {
     const kfm = prepped.fasts.find((f) => up(f.moveId) === knownFast.ident);
     if (kfm) {
-      currentDps = atk * bulk * fastOnlyDpsPerAtk(kfm, attackerTypes, atype);
+      currentDps = atk * bulk * fastOnlyDpsPerAtk(kfm, attackerTypes, atype) * nowScale;
       for (const kc of knownCharged) {
         if (kc.dead) continue;
         const kcm = chargedById.get(kc.ident);
         if (kcm) {
-          currentDps = Math.max(currentDps, dpsOf(kfm, kcm));
+          currentDps = Math.max(currentDps, dpsOf(kfm, kcm) * nowScale);
         }
       }
     }
@@ -497,10 +517,10 @@ export function assessRaidMon(args: AssessArgs): RaidAssessment | null {
   const nonBlockedPlans = plans.filter((p) => !p.frustrationBlocked);
   const afterRegularTmDps = Math.max(
     currentDps,
-    ...nonBlockedPlans.filter((p) => !p.needsElite).map((p) => p.dps),
+    ...nonBlockedPlans.filter((p) => !p.needsElite).map((p) => p.dps * nowScale),
     0,
   );
-  const afterEliteTmDps = Math.max(afterRegularTmDps, ...nonBlockedPlans.map((p) => p.dps), 0);
+  const afterEliteTmDps = Math.max(afterRegularTmDps, ...nonBlockedPlans.map((p) => p.dps * nowScale), 0);
   const bestAttainableDps = Math.max(afterEliteTmDps, pbMovesetDps);
   const onTypeFastExistsEarly = Array.from(fastById.values()).some((f) => f.type === atype);
   const hasOnTypeFastNow = Boolean(
@@ -518,6 +538,7 @@ export function assessRaidMon(args: AssessArgs): RaidAssessment | null {
       (!hasOnTypeFastNow || bestSwapFastDps >= bestKeepFastDps * (1 + tmMinGain / 100)),
   );
 
+  const lvTxt = (v: number) => String(Math.round(v * 10) / 10);
   const finish = (
     status: RaidEntryStatus,
     blocker: RaidBlocker | null,
@@ -528,10 +549,15 @@ export function assessRaidMon(args: AssessArgs): RaidAssessment | null {
     labelOverride?: string,
   ): RaidAssessment => {
     const chargedTmOptional = Boolean(hasOnTypeFastNow && status === 'ready' && upgradeHint.startsWith('Optional:'));
+    const dpsNow = p.dps * nowScale;
+    const dpsTarget = p.dps * targetScale;
+    const displayDps = status === 'needs_powerup' ? dpsTarget : dpsNow;
     const label =
       labelOverride ||
       (status === 'ready'
         ? 'Ready'
+        : status === 'needs_powerup'
+          ? `After power-up (L${lvTxt(mon.level)} → L${lvTxt(powerUpTargetLevel)})`
         : status === 'needs_tm'
           ? bagOk(p)
             ? p.needsElite && !p.needsRegular
@@ -549,7 +575,11 @@ export function assessRaidMon(args: AssessArgs): RaidAssessment | null {
       status,
       blocker,
       tmInBag: status === 'ready' ? true : bagOk(p),
-      dps: p.dps,
+      dps: displayDps,
+      dpsNow: Math.round(dpsNow * 100) / 100,
+      dpsTarget: Math.round(dpsTarget * 100) / 100,
+      needsPowerUp,
+      powerUpTargetLevel,
       moveset: movesetLabel(p.fast.ident, p.charged.ident),
       basis,
       currentMoveset,
@@ -597,6 +627,9 @@ export function assessRaidMon(args: AssessArgs): RaidAssessment | null {
       hint = `Optional: ${actionsFor(regular, elite && elite.dps > regular.dps * (1 + eliteMinGain / 100) ? elite : undefined).join('; ')} (+${Math.round((100 * (regular.dps - best.dps)) / best.dps)}% DPS)`;
     } else if (elite && elite.dps > best.dps * (1 + eliteMinGain / 100)) {
       hint = `Optional: ${actionsFor(elite).join('; ')} (+${Math.round((100 * (elite.dps - best.dps)) / best.dps)}% DPS)`;
+    }
+    if (needsPowerUp) {
+      return finish('needs_powerup', null, best, 'current', [], hint);
     }
     return finish('ready', null, best, 'current', [], hint);
   }
@@ -711,8 +744,9 @@ export function assessRaidMon(args: AssessArgs): RaidAssessment | null {
 
 export const RAID_STATUS_ORDER: Record<RaidEntryStatus, number> = {
   ready: 0,
-  needs_tm: 1,
-  blocked: 2,
+  needs_powerup: 1,
+  needs_tm: 2,
+  blocked: 3,
 };
 
 /** Display-friendly "ground" → "Ground". */

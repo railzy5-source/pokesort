@@ -1,4 +1,9 @@
 import type { CupDef, PogoConfig, VerdictType } from './types';
+import {
+  CUP_DEFINITIONS,
+  CUP_SEASON_WINDOW,
+  getActiveSeasonCupKeys,
+} from './cupDefinitions';
 
 export const LEAGUE_NAMES: Record<number, string> = {
   1500: 'Great',
@@ -18,28 +23,47 @@ export const META_GROUP_FILE: Record<number, string> = {
   10000: 'master',
 };
 
-export const BASE_CUPS: Record<string, CupDef> = {
-  little: {
-    title: 'Little',
-    cap: 500,
-    rule_kind: 'first_stage',
-    exclude_sids: new Set(['shuckle', 'smeargle', 'meltan']),
-    file: 'little',
-  },
-  fantasy: {
-    title: 'Fantasy',
-    cap: 1500,
-    rule_kind: 'types',
-    include_types: new Set(['dragon', 'steel', 'fairy']),
-    exclude_sids: new Set(),
-    file: 'fantasy',
-  },
-};
+function buildBaseCups(): Record<string, CupDef> {
+  const out: Record<string, CupDef> = {};
+  for (const [key, def] of Object.entries(CUP_DEFINITIONS)) {
+    const allowed = (def.allowed_types || []).map((t) => t.toLowerCase());
+    const banned = (def.banned_types || []).map((t) => t.toLowerCase());
+    const bannedSpecies = (def.banned_species || []).map((s) => String(s).toLowerCase());
+    out[key] = {
+      key,
+      title: def.name,
+      name: def.name,
+      cap: def.cp_cap,
+      cp_cap: def.cp_cap,
+      rule_kind: 'rules',
+      exclude_sids: new Set(bannedSpecies),
+      include_types: allowed.length > 0 ? new Set(allowed) : undefined,
+      allowed_types: allowed,
+      banned_types: banned,
+      banned_species: bannedSpecies,
+      mega_allowed: Boolean(def.mega_allowed),
+      theme_rule: def.theme_rule,
+      dex_min: def.dex_range?.[0],
+      dex_max: def.dex_range?.[1],
+      dex_region: def.dex_region,
+      ban_top_open_gl: def.ban_top_open_gl,
+      active_this_season: Boolean(def.active_this_season),
+      core_league_only: Boolean(def.core_league_only),
+      placeholder: Boolean(def.placeholder),
+      season_start_ms: CUP_SEASON_WINDOW.start_ms,
+      season_end_ms: CUP_SEASON_WINDOW.end_ms,
+      notes: def.notes,
+      file: def.file || key,
+    };
+  }
+  return out;
+}
 
-export const CUP_TITLES: Record<string, string> = {
-  little: 'Little',
-  fantasy: 'Fantasy',
-};
+export const BASE_CUPS: Record<string, CupDef> = buildBaseCups();
+
+export const CUP_TITLES: Record<string, string> = Object.fromEntries(
+  Object.entries(CUP_DEFINITIONS).map(([key, def]) => [key, def.name]),
+);
 
 export const RAID_USEFUL_TYPES = [
   'bug', 'dark', 'dragon', 'electric', 'fairy', 'fighting',
@@ -239,7 +263,7 @@ export const DEFAULT_CFG: PogoConfig = {
   protect_best_buddy: true,
   protect_top_pvp_iv: true,
   protect_top_pvp_iv_rank: 10,
-  protect_top_pvp_iv_leagues: ['1500', '2500'],
+  protect_top_pvp_iv_leagues: ['1500'],
   protect_top_pvp_iv_cups: true,
   protect_top_pvp_iv_min_cap_fraction: 0.95,
   protect_high_buddy_km: false,
@@ -272,15 +296,15 @@ export const DEFAULT_CFG: PogoConfig = {
   pve_model: { enabled: true },
 
   pvp: {
-    leagues: ['1500', '2500', '10000'],
-    cups: ['little', 'fantasy'],
-    keep_species_top: { '1500': 40, '2500': 25, '10000': 20 },
+    leagues: ['1500'],
+    cups: getActiveSeasonCupKeys(),
+    keep_species_top: { '1500': 40 },
     keep_iv_rank: 50,
-    maybe_species_top: { '1500': 70, '2500': 50, '10000': 40 },
+    maybe_species_top: { '1500': 70 },
     maybe_iv_rank: 120,
-    relevant_species_top: { '1500': 150, '2500': 150, '10000': 100 },
+    relevant_species_top: { '1500': 150 },
     prefer_shadow_rankings: true,
-    builds_per_species_league: { '1500': 1, '2500': 1, '10000': 1 },
+    builds_per_species_league: { '1500': 1 },
     master_min_iv_pct: 93.0,
     min_composite: 1220,
   },
@@ -541,14 +565,14 @@ export const USER_CONFIG_PRESET: Record<string, unknown> = {
   power_level_floor: 25,
   pvp: {
     leagues: ['1500'],
-    cups: ['fantasy'],
-    keep_species_top: { '1500': 40, '2500': 25, '10000': 20 },
+    cups: getActiveSeasonCupKeys(),
+    keep_species_top: { '1500': 40 },
     keep_iv_rank: 50,
-    maybe_species_top: { '1500': 70, '2500': 50, '10000': 40 },
+    maybe_species_top: { '1500': 70 },
     maybe_iv_rank: 120,
-    relevant_species_top: { '1500': 150, '2500': 150, '10000': 100 },
+    relevant_species_top: { '1500': 150 },
     prefer_shadow_rankings: true,
-    builds_per_species_league: { '1500': 1, '2500': 1, '10000': 1 },
+    builds_per_species_league: { '1500': 1 },
     master_min_iv_pct: 93,
     min_composite: 1220,
   },
@@ -586,11 +610,13 @@ export function getActiveLeaguesAndCups(cfg: PogoConfig): {
   caps: number[];
   cups: Record<string, CupDef>;
 } {
-  const wantLeagues = new Set((cfg.pvp?.leagues || ['1500', '2500', '10000']).map(String));
-  const caps = [1500, 2500, 10000].filter((c) => wantLeagues.has(String(c)));
+  // Master League, Ultra League and Little Cup are retired: only Great League and
+  // supported cups can be active, even if an old saved config still lists them.
+  const wantLeagues = new Set((cfg.pvp?.leagues || ['1500']).map(String));
+  const caps = [1500].filter((c) => wantLeagues.has(String(c)));
   const activeCaps = caps.length > 0 ? caps : [1500];
 
-  const wantCups = new Set((cfg.pvp?.cups ?? Object.keys(BASE_CUPS)).map(String));
+  const wantCups = new Set((cfg.pvp?.cups ?? getActiveSeasonCupKeys()).map(String));
   const cups: Record<string, CupDef> = {};
   for (const [k, def] of Object.entries(BASE_CUPS)) {
     if (wantCups.has(k)) {

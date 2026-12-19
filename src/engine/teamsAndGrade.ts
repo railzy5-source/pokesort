@@ -71,6 +71,7 @@ import {
   buildXpLevelPlan,
 } from './accountHub';
 import { buildCuratedMegaStatus, type CuratedMegaTypeRow } from './megaCurated';
+import { buildCupReport } from './cupEligibility';
 import {
   allEliteMoveIds,
   canJoinMaxBattle,
@@ -684,6 +685,8 @@ export function buildRaidTeams(
     /** Where `score` comes from: Pokébattler points or the internal formula. Never mixed inside one type. */
     source: 'pokebattler' | 'internal';
     pct: number;
+    /** Score at the power-up target level, for the separate after-power-up tier. */
+    powerUpScore: number;
     primary: boolean;
     speciesPbPoints: number;
   }
@@ -720,18 +723,27 @@ export function buildRaidTeams(
         const a = assessRaidMon({ mon: m, species: sp, dex, cfg, teamType: atype, tmBag, dualRoleMax: isDualMax });
         if (!a || a.dps <= 0) continue;
 
-        // Real moveset DPS scaling: ratio of assessed moveset DPS to species' best attainable L40 moveset DPS
-        // (replaces the coarse 1.0/0.97/0.88/0.72/0.35 heuristic).
+        // Real moveset DPS scaling: ratio of assessed moveset DPS to species' best attainable moveset DPS
+        // at the SAME level (current level for ready/moveset candidates).
+        const sameLevelDps = a.status === 'needs_powerup' ? a.dpsNow : a.dps;
         const movesetRatio =
-          a.pbMovesetDps > 0 ? Math.max(0.05, Math.min(1.05, a.dps / a.pbMovesetDps)) : 1.0;
+          a.pbMovesetDps > 0 ? Math.max(0.05, Math.min(1.05, sameLevelDps / a.pbMovesetDps)) : 1.0;
+        const powerUpTargetLevel = Math.max(
+          m.level,
+          Number(cfg.raid?.power_level ?? 40),
+          Number(cfg.coverage?.build_target_level ?? 0),
+        );
 
         let score: number;
+        let powerUpScore: number;
         if (usePb) {
           // Pokébattler points for this species, scaled by real CPM, real ATK IV, and real moveset DPS ratio.
           score = specimenPbScore(hit[1], m.level, m.a, sp.baseStats.atk, movesetRatio);
+          powerUpScore = specimenPbScore(hit[1], powerUpTargetLevel, m.a, sp.baseStats.atk, movesetRatio);
         } else {
           // Internal formula: rank by the real DPS of the moves it has (or would have), exactly as displayed.
           score = a.dps;
+          powerUpScore = a.dpsTarget;
         }
 
         const cand: AttackerCand = {
@@ -739,6 +751,7 @@ export function buildRaidTeams(
           sid: d,
           a,
           score,
+          powerUpScore,
           tie: raidSlotOrderScore(m, a.dps, d),
           source: usePb ? 'pokebattler' : 'internal',
           pct: (100 * score) / (ref || 1),
@@ -844,7 +857,7 @@ export function buildRaidTeams(
   const fixPairs: { atype: string; c: AttackerCand }[] = [];
   for (const ctx of ctxs) {
     for (const c of ctx.cands) {
-      if (taken.has(c.mon.uid) || c.a.status === 'ready') continue;
+      if (taken.has(c.mon.uid) || c.a.status === 'ready' || c.a.status === 'needs_powerup') continue;
       if (c.pct < spareFloor && !isDualMaxFix(ctx.atype, c)) continue;
       if (c.score <= (teamFloorScore.get(ctx.atype) ?? 0)) continue; // would not improve this team
       fixPairs.push({ atype: ctx.atype, c });
@@ -944,6 +957,7 @@ export function buildRaidTeams(
 
     for (const c of ctx.cands) {
       const m = c.mon;
+      const needsPowerUp = c.a.status === 'needs_powerup';
       const needsFix = c.a.status !== 'ready' || c.a.evolveFirst || m.level < teamMinLevel;
       const optionalChTm =
         c.a.status === 'ready' &&
@@ -953,8 +967,12 @@ export function buildRaidTeams(
 
       const sp = dex.byId.get(c.sid) || m.species!;
       // Keep TM-only fixes free of unknown-candy level-ups so finite TM bag allocation resolves deterministically.
-      const tmOnlyFix = (c.a.status === 'needs_tm' && !c.a.evolveFirst) || optionalChTm;
-      const targetLv = !tmOnlyFix && m.level < teamMinLevel ? pveTargetLv : m.level;
+      const tmOnlyFix = !needsPowerUp && ((c.a.status === 'needs_tm' && !c.a.evolveFirst) || optionalChTm);
+      const targetLv = needsPowerUp
+        ? Math.max(m.level, c.a.powerUpTargetLevel || pveTargetLv)
+        : !tmOnlyFix && m.level < teamMinLevel
+        ? pveTargetLv
+        : m.level;
       const rowCost = buildRowCosts(
         {
           ...m,
@@ -980,12 +998,22 @@ export function buildRaidTeams(
         hard_blockers: c.a.blocker === 'frustration' ? ['Knows Frustration'] : [],
       };
 
-      const targetDps =
-        optionalChTm
-          ? c.a.afterRegularTmDps
-          : c.a.dps;
-      const lvlRatio = targetLv > m.level ? (CPM[targetLv] ?? CPM[30]) / (CPM[Math.round(m.level * 2) / 2] ?? CPM[20]) : 1;
-      const movesRatio = c.a.pbMovesetDps > 0 ? Math.max(0.05, Math.min(1.05, targetDps / c.a.pbMovesetDps)) : 1;
+      const targetDps = needsPowerUp
+        ? (c.a.dpsTarget ?? c.a.dps)
+        : optionalChTm
+        ? c.a.afterRegularTmDps
+        : c.a.dps;
+      const lvlRatio = needsPowerUp
+        ? 1
+        : targetLv > m.level
+        ? (CPM[targetLv] ?? CPM[30]) / (CPM[Math.round(m.level * 2) / 2] ?? CPM[20])
+        : 1;
+      const ratioDps = needsPowerUp
+        ? (c.a.dpsNow ?? c.a.dps)
+        : optionalChTm
+        ? c.a.afterRegularTmDps
+        : c.a.dps;
+      const movesRatio = c.a.pbMovesetDps > 0 ? Math.max(0.05, Math.min(1.05, ratioDps / c.a.pbMovesetDps)) : 1;
       const upgradedScore = usePb
         ? specimenPbScore(c.speciesPbPoints, targetLv, m.a, sp.baseStats.atk, movesRatio)
         : targetDps * lvlRatio;
@@ -1087,6 +1115,38 @@ export function buildRaidTeams(
     spMap.set(sk, (spMap.get(sk) || 0) + 1);
   }
   for (const ctx of ctxs) viewBEntriesByType.get(ctx.atype)!.sort(byCombat);
+
+  // Separate after-power-up tier: moves-ready Pokémon below the target level. They are NOT ready now.
+  const powerUpPairs: { atype: string; c: AttackerCand }[] = [];
+  for (const ctx of ctxs) {
+    for (const c of ctx.cands) {
+      if (c.a.status !== 'needs_powerup') continue;
+      if (c.mon.level < teamMinLevel) continue;
+      powerUpPairs.push({ atype: ctx.atype, c });
+    }
+  }
+  powerUpPairs.sort(
+    (x, y) =>
+      y.c.powerUpScore - x.c.powerUpScore ||
+      y.c.a.dpsTarget - x.c.a.dpsTarget ||
+      Number(y.c.primary) - Number(x.c.primary) ||
+      y.c.mon.iv_pct - x.c.mon.iv_pct,
+  );
+  const powerUpBy = new Map<string, AttackerCand[]>(ctxs.map((c) => [c.atype, []]));
+  const powerUpTaken = new Set<string>(taken);
+  const powerUpSpeciesCount = new Map<string, Map<string, number>>();
+  for (const t of RAID_USEFUL_TYPES) powerUpSpeciesCount.set(t, new Map());
+  for (const { atype, c } of powerUpPairs) {
+    if (powerUpTaken.has(c.mon.uid)) continue;
+    const list = powerUpBy.get(atype)!;
+    if (list.length >= teamSize) continue;
+    const spMap = powerUpSpeciesCount.get(atype)!;
+    const sk = speciesKey(c.sid);
+    if ((spMap.get(sk) || 0) >= maxSameSpecies) continue;
+    powerUpTaken.add(c.mon.uid);
+    list.push(c);
+    spMap.set(sk, (spMap.get(sk) || 0) + 1);
+  }
 
   // ======================================================================
   // Build the output for each type
@@ -1283,7 +1343,9 @@ export function buildRaidTeams(
         ready: readyBy.get(atype)!.length,
         needs_tm: buildSpots + fixList.filter((c) => c.a.status === 'needs_tm').length,
         blocked: fixList.filter((c) => c.a.status === 'blocked').length,
+        needs_powerup: powerUpBy.get(atype)!.length,
       },
+      after_powerup: powerUpBy.get(atype)!.map((c) => raidEntryFrom(c, 'backup', 0, dex)),
       after_investment: {
         entries: viewBEntries,
         mega: viewBMega,
@@ -1335,6 +1397,16 @@ function raidEntryFrom(
     cp: m.cp,
     iv: ivStr(m),
     dps: Math.round(c.a.dps * 100) / 100,
+    dps_current: Math.round((c.a.dpsNow ?? c.a.dps) * 100) / 100,
+    dps_target: Math.round((c.a.dpsTarget ?? c.a.dps) * 100) / 100,
+    power_up_to:
+      c.a.powerUpTargetLevel > m.level ? Math.round(c.a.powerUpTargetLevel * 10) / 10 : undefined,
+    tier:
+      c.a.status === 'needs_powerup'
+        ? 'after_powerup'
+        : c.a.status === 'ready'
+        ? 'ready_now'
+        : undefined,
     rank_score: c.score !== undefined ? Math.round(c.score * 100) / 100 : undefined,
     score_source: c.source,
     level: Math.round(m.level * 10) / 10,
@@ -3317,11 +3389,7 @@ export function buildPriorityLists(
         shadow: m.is_shadow,
         needs_second_move: Boolean(r.needs_second_move) || r.build_status === 'Needs second charged move',
       };
-      if (e.cap >= 10000) ml.push(entry);
-      else if (e.cap === 2500) {
-        ul.push(entry);
-        glul.push(entry);
-      } else {
+      if (e.cap === 1500) {
         gl.push(entry);
         glul.push(entry);
       }
@@ -3760,6 +3828,7 @@ export function buildFullReport(params: {
     resourceLedger,
   );
   const holding = buildHoldSummary(mons, auxMap);
+  const cupReport = buildCupReport(mons, dex, cfg);
   const briefing = buildBriefing(
     rawData,
     mons,
@@ -3858,17 +3927,23 @@ export function buildFullReport(params: {
       raid: placementRaid,
       max: placementMax,
     },
+    cups: cupReport,
     settings: {
       leagues: caps.map(String),
       cups: Object.keys(cups),
-      available_leagues: Object.entries(LEAGUE_NAMES).map(([capStr, name]) => ({
-        id: capStr,
-        name: `${name} League`,
-        cap: Number(capStr),
-      })),
+      available_leagues: Object.entries(LEAGUE_NAMES)
+        .filter(([capStr]) => caps.includes(Number(capStr)))
+        .map(([capStr, name]) => ({
+          id: capStr,
+          name: `${name} League`,
+          cap: Number(capStr),
+        })),
       available_cups: Object.entries(BASE_CUPS).map(([key, def]) => ({
         key,
         name: def.title,
+        active_this_season: Boolean(def.active_this_season),
+        mega_allowed: Boolean(def.mega_allowed),
+        theme_rule: def.theme_rule,
       })),
       user_cfg: cfg as unknown as Record<string, unknown>,
     },

@@ -23,7 +23,8 @@ import {
   SUPER_EFFECTIVE,
   TYPE_CHART,
 } from './defaultConfig';
-import { buildSpreads, CPM, ivRankFromSpreads, type SpreadTable } from './cpmTable';
+import { buildSpreads, CPM, cpmForLevel, ivRankFromSpreads, type SpreadTable } from './cpmTable';
+import { isSpeciesBanned, resolveCupBannedSpecies } from './cupDefinitions';
 import { boostTypesFor, isCrownedForm, isMegaForm, megaBaseOf } from './pgsParser';
 import type {
   BuildStatus,
@@ -1374,15 +1375,51 @@ export class Dex {
   }
 
   cupAllows(sid: string, cupSpec: CupDef): boolean {
-    if (cupSpec.exclude_sids.has(sid)) return false;
     const sp = this.byId.get(sid);
     if (!sp || sp.released === false) return false;
-    if (cupSpec.rule_kind === 'first_stage') {
-      if (sp.family?.parent) return false;
-      return true;
+
+    // Data-driven cup rules. Missing data (color, Hisui dex, Catch season window) is never guessed:
+    // the cup returns no eligible species until the missing data is supplied.
+    const openGlTop = (this.pvpRows.get(1500) || []).map((x) => x[0]);
+    const banned = resolveCupBannedSpecies(cupSpec, openGlTop);
+    if (isSpeciesBanned(sid, banned)) return false;
+
+    // PvPoke pads single types with "none" (e.g. ['normal', 'none']); drop it and dedupe.
+    const types = Array.from(
+      new Set(
+        (sp.types || [])
+          .map((t) => String(t).toLowerCase())
+          .filter((t) => t && t !== 'none'),
+      ),
+    );
+    const allowed = (cupSpec.allowed_types || (cupSpec.include_types ? Array.from(cupSpec.include_types) : []))
+      .map((t) => String(t).toLowerCase());
+    const bannedTypes = (cupSpec.banned_types || []).map((t) => String(t).toLowerCase());
+    if (allowed.length > 0 && !types.some((t) => allowed.includes(t))) return false;
+    if (bannedTypes.length > 0 && types.some((t) => bannedTypes.includes(t))) return false;
+
+    if (cupSpec.placeholder) return false;
+
+    if (cupSpec.theme_rule === 'middle_evolution') {
+      return Boolean(sp.family?.parent) && (sp.family?.evolutions?.length ?? 0) > 0;
     }
-    if (cupSpec.rule_kind === 'types' && cupSpec.include_types) {
-      return (sp.types || []).some((t) => cupSpec.include_types!.has(t.toLowerCase()));
+    if (cupSpec.theme_rule === 'dex_range') {
+      if (cupSpec.dex_region === 'hisui') return false;
+      const dexNum = Number(sp.dex ?? 0);
+      const min = Number(cupSpec.dex_min ?? 0);
+      const max = Number(cupSpec.dex_max ?? 9999);
+      return dexNum >= min && dexNum <= max;
+    }
+    if (cupSpec.theme_rule === 'single_type_only') {
+      return types.length === 1;
+    }
+    if (cupSpec.theme_rule === 'catch_season' || cupSpec.theme_rule === 'color_red_pink') {
+      return false;
+    }
+
+    // Legacy fallback for old CupDef callers.
+    if (cupSpec.rule_kind === 'first_stage') {
+      return !sp.family?.parent;
     }
     return true;
   }
@@ -1503,6 +1540,7 @@ export function estimatedRaidDps(
   dex: Dex,
   atypeOverride?: string,
   targetSidOverride?: string,
+  levelOverride?: number,
 ): number | null {
   const atype = atypeOverride || mon.raid_type;
   if (!mon.species || !atype) return null;
@@ -1517,7 +1555,8 @@ export function estimatedRaidDps(
   const coeff = dex.raidCoeff(targetSid, atype);
   if (coeff === null) return null;
   const atkStat = target.baseStats.atk + mon.a;
-  let effectiveAtk = atkStat * CPM[40.0];
+  const level = levelOverride ?? 40.0;
+  let effectiveAtk = atkStat * cpmForLevel(level);
   const sh = Boolean(mon.is_shadow && dex.cfg.raid?.prefer_shadow);
   if (sh) {
     effectiveAtk *= Number(dex.cfg.raid?.shadow_dps_bonus ?? 1.2);

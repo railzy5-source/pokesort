@@ -570,6 +570,7 @@ export function toMon(
     raid_sid: null,
     raid_rank: null,
     raid_dps: 0,
+    raid_dps_target: 0,
     raid_reject: '',
     raid_reserve: false,
     max_type: null,
