@@ -58,6 +58,7 @@ import {
   extractBagResources,
   requiredEvolutionItem,
 } from './accountFeatures';
+import { buildSearchStringExport } from './searchStringExport';
 import {
   buildBattleMvps,
   buildBuddyPoffinPlan,
@@ -4114,6 +4115,12 @@ export function buildFullReport(params: {
       origin_move: m.origin_move,
       origin_events: m.origin_events,
       location_card: m.location_card,
+      types: (m.species?.types || []).map((t) => String(t).toLowerCase()),
+      is_legendary: Boolean(m.species?.tags?.includes('legendary')),
+      is_mythical: Boolean(m.species?.tags?.includes('mythical')),
+      is_ultra_beast: Boolean(m.species?.tags?.includes('ultrabeast')),
+      is_favorite: Boolean(m.is_favorite),
+      size_code: Number((m.raw as any)?.size || 0),
       manual_override: manualKeepSet.has(m.uid)
         ? 'keep'
         : manualTransferSet.has(m.uid)
@@ -4356,6 +4363,7 @@ export function buildFullReport(params: {
   };
 
   report.audit = auditReport(report);
+  report.search_strings = buildSearchStringExport(report);
   return report;
 }
 

@@ -794,6 +794,14 @@ export interface ReportMon {
   origin_move?: string | null;
   origin_events?: string[];
   location_card?: string;
+  /** Species types, lower-case. Used by the search-string export. */
+  types?: string[];
+  is_legendary?: boolean;
+  is_mythical?: boolean;
+  is_ultra_beast?: boolean;
+  is_favorite?: boolean;
+  /** Raw PGS size code (1 = XXS, 5 = XXL). Used by the search-string export. */
+  size_code?: number;
   manual_override?: 'keep' | 'transfer' | null;
   wait_cd_move?: string | null;
   wait_cd_reason?: string;
@@ -1105,6 +1113,44 @@ export interface EvolveItem {
   wait_cd_move?: string | null;
   wait_cd_reason?: string;
   search?: string;
+}
+
+export interface SearchStringChunk {
+  index: number;
+  query: string;
+  length: number;
+  count: number;
+}
+
+export interface SearchStringGroup {
+  key: string;
+  section: 'core_verdicts' | 'raid_by_type' | 'max_battle' | 'pvp' | 'trade_stock' | 'cleanup';
+  section_label: string;
+  tag: string;
+  label: string;
+  description: string;
+  target_count: number;
+  matched_count: number;
+  mismatch: number;
+  mismatch_note?: string;
+  limitations?: string;
+  chunks: SearchStringChunk[];
+}
+
+export interface SearchStringCrossCheck {
+  query: string;
+  tag_query: string;
+  returns_count: number;
+  returns: { id: string; species: string; cp: number; verdict: VerdictType; search: string }[];
+  note: string;
+}
+
+export interface SearchStringExport {
+  chunk_limit: number;
+  groups: SearchStringGroup[];
+  cross_check: SearchStringCrossCheck;
+  existing_tags: { name: string; count: number }[];
+  notes: string[];
 }
 
 export interface SafeTransferBatch {
@@ -2149,6 +2195,8 @@ export interface ReportJson {
     };
   };
   holding: HoldBucket[];
+  /** Ready-to-paste in-game search strings with counts and mismatch flags. */
+  search_strings?: SearchStringExport;
   max_battle: {
     dynamax: number;
     gigantamax: number;
