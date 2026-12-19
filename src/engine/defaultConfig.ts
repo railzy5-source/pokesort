@@ -341,6 +341,24 @@ export const DEFAULT_CFG: PogoConfig = {
 
   trade: {
     gmax_top_rank: 15,
+    // 2019 catches are not guaranteed Lucky (cutoff is before 1 Jan 2019). Keep only these chosen 2019 specimens as
+    // trade stock; other 2019 catches follow normal routing (normally TRANSFER when they have no other trade use).
+    lucky_2019_stock: [
+      { sid: 'drapion', iv: '12/15/15' },
+      { sid: 'honchkrow', iv: '15/13/14' },
+      { sid: 'blaziken', iv: '12/14/13' },
+      { sid: 'swampert', iv: '12/15/12' },
+      { sid: 'bagon', iv: '14/13/15' },
+      { sid: 'shelgon', iv: '14/14/14' },
+      { sid: 'electivire', iv: '15/11/13' },
+      { sid: 'rhydon', iv: '14/10/15' },
+      { sid: 'snorlax', iv: '15/8/15' },
+      { sid: 'skarmory', iv: '10/15/13' },
+      { sid: 'umbreon', iv: '11/14/11' },
+      { sid: 'mr_mime', iv: '15/15/13' },
+      { sid: 'tauros', iv: '13/15/14' },
+      { sid: 'zangoose', iv: '13/15/14' },
+    ],
   },
   max_battle: {
     enabled: true,

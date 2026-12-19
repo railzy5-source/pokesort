@@ -74,6 +74,7 @@ import { buildCuratedMegaStatus, type CuratedMegaTypeRow } from './megaCurated';
 import {
   allEliteMoveIds,
   canJoinMaxBattle,
+  currentFastType,
   currentMoves,
   Dex,
   estimatedMegaDps,
@@ -664,7 +665,8 @@ export function buildRaidTeams(
   const allMegaUids = new Set(Array.from(megaByType.values()).map((c) => c.mon.uid));
   // Types with no unlocked Mega: the closest candidate and what it still needs (investment only, never a slot).
   const megaInvestByType = pickMegaInvestments(mons, dex, RAID_USEFUL_TYPES, megaByType, takenUids, cfg);
-  // A Pokémon that holds a Max Battle slot is not also a raid team attacker (it keeps its fast move for Max).
+  // A Pokémon that holds a Max Battle slot may also compete for a raid team, but ONLY when its current Fast Attack
+  // matches that raid team's type. Off-type Max holders stay Max-only.
   const maxHolderUids = new Set(
     mons.filter((m) => m.max_type && !m.max_reject && canJoinMaxBattle(m)).map((m) => m.uid),
   );
@@ -706,14 +708,16 @@ export function buildRaidTeams(
     const cands: AttackerCand[] = [];
     for (const m of mons) {
       // A Mega Pokémon belongs to exactly one team, so it is never also a regular attacker on another team.
-      if (isOutOfPlay(m) || allMegaUids.has(m.uid) || maxHolderUids.has(m.uid) || !m.species) continue;
+      if (isOutOfPlay(m) || allMegaUids.has(m.uid) || !m.species) continue;
+      const isDualMax = maxHolderUids.has(m.uid);
+      if (isDualMax && currentFastType(dex, m) !== atype) continue;
       let best: AttackerCand | null = null;
       for (const d of dex.descendants(m.species.speciesId)) {
         const hit = dex.raidPos.get(atype)?.get(d);
         if (!hit || hit[0] > speciesRankCap) continue;
         const sp = dex.byId.get(d);
         if (!sp) continue;
-        const a = assessRaidMon({ mon: m, species: sp, dex, cfg, teamType: atype, tmBag });
+        const a = assessRaidMon({ mon: m, species: sp, dex, cfg, teamType: atype, tmBag, dualRoleMax: isDualMax });
         if (!a || a.dps <= 0) continue;
 
         // Real moveset DPS scaling: ratio of assessed moveset DPS to species' best attainable L40 moveset DPS
@@ -796,10 +800,12 @@ export function buildRaidTeams(
   }
 
   // 2b - open spots: Pokémon that need a TM you already HAVE, on their home type only.
+  const isDualMaxFix = (atype: string, c: AttackerCand) =>
+    c.a.status === 'needs_tm' && maxHolderUids.has(c.mon.uid) && currentFastType(dex, c.mon) === atype;
   const buildPairs: { atype: string; c: AttackerCand }[] = [];
   for (const ctx of ctxs) {
     for (const c of ctx.cands) {
-      if (c.a.status === 'needs_tm' && c.a.tmInBag && c.primary && c.pct >= spareFloor) buildPairs.push({ atype: ctx.atype, c });
+      if (c.a.status === 'needs_tm' && c.a.tmInBag && c.primary && (c.pct >= spareFloor || isDualMaxFix(ctx.atype, c))) buildPairs.push({ atype: ctx.atype, c });
     }
   }
   buildPairs.sort(byRelative);
@@ -838,7 +844,8 @@ export function buildRaidTeams(
   const fixPairs: { atype: string; c: AttackerCand }[] = [];
   for (const ctx of ctxs) {
     for (const c of ctx.cands) {
-      if (taken.has(c.mon.uid) || c.a.status === 'ready' || c.pct < spareFloor) continue;
+      if (taken.has(c.mon.uid) || c.a.status === 'ready') continue;
+      if (c.pct < spareFloor && !isDualMaxFix(ctx.atype, c)) continue;
       if (c.score <= (teamFloorScore.get(ctx.atype) ?? 0)) continue; // would not improve this team
       fixPairs.push({ atype: ctx.atype, c });
     }
@@ -1365,6 +1372,7 @@ export function buildMaxTeams(mons: MonModel[], dex: Dex, cfg: PogoConfig): MaxT
       .filter(
         (m) =>
           !isOutOfPlay(m) &&
+          !m.max_reject &&
           (m.is_dynamax || m.is_gigantamax) &&
           m.max_type === atype &&
           m.max_dps > 0,

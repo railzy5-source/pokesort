@@ -125,6 +125,8 @@ export interface PogoConfig {
   trade?: {
     /** A Gigantamax Pokémon is offered as "high end" when its species ranks this high (or better) as a Max attacker. */
     gmax_top_rank?: number;
+    /** 2019 catches kept as trade stock even though 2019 is not guaranteed Lucky. Match by species id + exact IVs. */
+    lucky_2019_stock?: { sid: string; iv: string }[];
   };
   protect_iv_pct: number;
   protect_iv_scope: string;

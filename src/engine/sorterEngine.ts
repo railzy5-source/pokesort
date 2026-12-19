@@ -17,7 +17,7 @@ import {
   getAux,
   type MonAux,
 } from './placementAndGates';
-import { parsePgsExport, resolveAccount, toMon } from './pgsParser';
+import { accField, parsePgsExport, resolveAccount, toMon } from './pgsParser';
 import {
   applyExternalRaidRankings,
   loadPokebattlerTypeRankings,
@@ -27,6 +27,7 @@ import { buildLedger } from './resourceLedger';
 import {
   createPveContext,
   createSizeContext,
+  currentFastType,
   Dex,
 } from './pveModel';
 import { buildFullReport } from './teamsAndGrade';
@@ -173,7 +174,13 @@ export function analyzePgsExport(
   // Move type depends on its fast move), then raid placement skips every Pokémon that really holds a Max slot.
   const maxPlace = assignTypes(mons, dex, cfg, 'max', auxMap);
   applyMaxGate(mons, cfg, auxMap);
-  const holdsMaxSlot = (m: MonModel) => Boolean(m.max_type && !m.max_reject);
+  // Dual role: a Max-slot Pokémon may also compete for a raid slot only when its current Fast Attack matches that
+  // raid team's type (so no move change is needed). Off-type Max holders stay Max-only.
+  const holdsMaxSlot = (m: MonModel, type?: string) => {
+    if (!(m.max_type && !m.max_reject)) return false;
+    if (!type) return true;
+    return currentFastType(dex, m) !== type;
+  };
   const raidPlace = assignTypes(mons, dex, cfg, 'raid', auxMap, holdsMaxSlot);
 
   onStage?.('Evaluating PvP leagues, IV ranks & quality gates…', 72);
@@ -182,8 +189,12 @@ export function analyzePgsExport(
     eliteFast: preLedger.elite_fast_tm.state === 'known' ? preLedger.elite_fast_tm.value : undefined,
     eliteCharged: preLedger.elite_charged_tm.state === 'known' ? preLedger.elite_charged_tm.value : undefined,
   };
+  const tradingObj = (accField<Record<string, unknown>>(parsed.rawData, 'trading') || {}) as Record<string, unknown>;
+  const glRaw = tradingObj.guaranteedLuckyTradesRemaining;
+  const guaranteedLuckyRemaining =
+    glRaw !== undefined && glRaw !== null && !Number.isNaN(Number(glRaw)) ? Number(glRaw) : null;
   (cfg as any).battleParties = (parsed.rawData as any).battleParties ?? (parsed.rawData as any).playerPreferences?.battleParties;
-  classifyMons(mons, dex, cfg, caps, cups, auxMap, pvpBag);
+  classifyMons(mons, dex, cfg, caps, cups, auxMap, pvpBag, guaranteedLuckyRemaining);
   const covState = computeCoverageFirst(mons, dex, cfg);
 
   // B:3 — Compute exact purified CP preview using species base stats

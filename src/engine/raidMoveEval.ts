@@ -117,6 +117,8 @@ export interface AssessArgs {
   tmBag: RaidTmBag;
   /** Mega/Primal forms never get the Shadow bonus. */
   isMega?: boolean;
+  /** Max-slot holder competing for a raid slot: keep strict "ready" (current Charged Move must also be on-type). */
+  dualRoleMax?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -523,10 +525,12 @@ export function assessRaidMon(args: AssessArgs): RaidAssessment | null {
     basis: 'current' | 'after_tm',
     tmActions: string[],
     upgradeHint = '',
+    labelOverride?: string,
   ): RaidAssessment => {
     const chargedTmOptional = Boolean(hasOnTypeFastNow && status === 'ready' && upgradeHint.startsWith('Optional:'));
     const label =
-      status === 'ready'
+      labelOverride ||
+      (status === 'ready'
         ? 'Ready'
         : status === 'needs_tm'
           ? bagOk(p)
@@ -540,7 +544,7 @@ export function assessRaidMon(args: AssessArgs): RaidAssessment | null {
             ? 'Cannot fix without Elite TM'
             : blocker === 'frustration'
               ? 'Cannot fix: Frustration'
-              : 'Evolve first';
+              : 'Evolve first');
     return {
       status,
       blocker,
@@ -576,7 +580,9 @@ export function assessRaidMon(args: AssessArgs): RaidAssessment | null {
   // The Fast Attack decides readiness: it has to be of the team's type (when this species can have one at all).
   const onTypeFastExists = Array.from(fastById.values()).some((f) => f.type === atype);
   const fastIsOnType = (p: Plan) => fastById.get(p.fast.ident)?.type === atype;
-  const readyPlans = plans.filter((p) => cost(p) === 0 && (!onTypeFastExists || fastIsOnType(p))).sort(byDps);
+  const readyPlans = plans
+    .filter((p) => cost(p) === 0 && (!onTypeFastExists || fastIsOnType(p)) && !(args.dualRoleMax && p.fastOnly))
+    .sort(byDps);
   if (readyPlans.length > 0 && !evolveFirst && !unreadable) {
     const best = readyPlans[0];
     // Optional upgrade: would a TM be worth it?
@@ -611,9 +617,32 @@ export function assessRaidMon(args: AssessArgs): RaidAssessment | null {
   }
   const dead = knownCharged.find((k) => k.dead);
 
+  // Dual-role Max holder with an on-type Fast Attack but no on-type Charged Move: it competes for the raid slot, but
+  // always as "Needs Charged TM" (never "Ready").
+  if (args.dualRoleMax) {
+    const chargedTargets = plans
+      .filter((p) => !p.fastOnly && !p.frustrationBlocked && p.fast.route === 'known' && fastIsOnType(p) && p.charged.route !== 'known')
+      .sort(byDps);
+    const regularTarget = chargedTargets.find((p) => !p.needsElite);
+    const eliteTarget = chargedTargets.find((p) => p.charged.route === 'elite_tm');
+    let target = regularTarget || eliteTarget;
+    if (target) {
+      const lines = [
+        ...prefix,
+        ...actionsFor(
+          target,
+          regularTarget && eliteTarget && eliteTarget.dps > regularTarget.dps * (1 + eliteMinGain / 100) ? eliteTarget : undefined,
+        ),
+      ];
+      return finish('needs_tm', null, target, 'after_tm', lines, '', 'Needs Charged TM');
+    }
+  }
+
   // The ONLY thing that blocks a raider is a missing on-type Fast Attack. Any Charged Move the Pokémon already knows counts
   // toward the DPS; Charged TMs are shown as an optional upgrade.
-  const fastFix = feasible.filter((p) => p.charged.route === 'known' && (!onTypeFastExists || fastIsOnType(p)));
+  const fastFix = feasible.filter(
+    (p) => p.charged.route === 'known' && (!onTypeFastExists || fastIsOnType(p)) && !(args.dualRoleMax && p.fastOnly),
+  );
   const fastFixRegular = fastFix.filter((p) => !p.needsElite).sort(byDps);
   const fastFixElite = fastFix.filter((p) => p.needsElite).sort(byDps)[0];
   const optionalCharged = (target: Plan): string => {

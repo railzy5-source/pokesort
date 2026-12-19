@@ -362,6 +362,15 @@ export function fastMoveType(pve: PveContext, m: MonModel): string | null {
 }
 
 /**
+ * Type of the Pokémon's CURRENT Fast Attack, trusted only when the move-id table is reliable.
+ * Returns null when the Fast Attack type cannot be read (for example an offline snapshot).
+ */
+export function currentFastType(dex: Dex, m: MonModel): string | null {
+  if (!dex.moveIdsTrusted) return null;
+  return fastMoveType(dex.pve, m);
+}
+
+/**
  * The type of the attacking Max Move this Pokémon has RIGHT NOW (null = cannot tell).
  *   - Dynamax:       follows the type of its Fast Attack (Hidden Power always gives Max Strike = Normal).
  *                    Changing the Fast Attack with a Fast TM changes it.
