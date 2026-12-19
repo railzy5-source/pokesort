@@ -13,6 +13,7 @@ export type TabKey =
   | 'pvp'
   | 'mega'
   | 'trade'
+  | 'searches'
   | 'buddy'
   | 'showcase'
   | 'depth'
@@ -112,6 +113,7 @@ export const TABS: { key: TabKey; label: string }[] = [
   { key: 'pvp', label: 'PvP' },
   { key: 'mega', label: 'Mega' },
   { key: 'trade', label: 'Trade & Lucky' },
+  { key: 'searches', label: 'Tag Searches' },
   { key: 'buddy', label: 'Buddy & Eggs' },
   { key: 'showcase', label: 'Showcase' },
   { key: 'depth', label: 'Collection' },
