@@ -140,11 +140,16 @@ for (const file of FILES) {
       check(landoQ.blocker !== 'frustration', 'Frustration no longer blocks a raider (Charged Moves are optional)');
       check(/Rock Throw → Mud Shot/.test((landoQ.tm_actions || []).join(' ')), 'Landorus advice should include TM Rock Throw → Mud Shot');
     }
-    // Excadrill with Iron Head: ready only with a Ground Fast Attack
+    // Excadrill with Iron Head: ready only with a Ground Fast Attack. If it holds a Max slot, its off-type Charged
+    // Move still needs a Charged TM (dual-role rule), so it competes as "Needs Charged TM".
     for (const e of all2.filter((x) => x.name === 'Excadrill' && /Iron Head/.test(x.moveset))) {
       console.log('   Excadrill (Iron Head):', e.status_label, '→', (e.tm_actions || []).join(' | '));
-      if (fastType(e.moveset) === 'ground') check(e.status === 'ready', 'Excadrill with a Ground Fast Attack is ready');
-      else check(e.status !== 'ready', 'Excadrill without a Ground Fast Attack is not ready');
+      if (fastType(e.moveset) === 'ground') {
+        check(
+          e.status === 'ready' || (e.status === 'needs_tm' && e.status_label === 'Needs Charged TM'),
+          'Excadrill with a Ground Fast Attack is ready or Needs Charged TM for a Max holder',
+        );
+      } else check(e.status !== 'ready', 'Excadrill without a Ground Fast Attack is not ready');
     }
     check(fastOnlyReady > 0 || all2.every((e) => e.status !== 'ready'), 'some Pokémon are ready on their Fast Attack alone');
     const mamoBull = slots.filter((e) => e.name === 'Mamoswine' && /Bulldoze/.test(e.moveset) && e.slot === 'backup');
