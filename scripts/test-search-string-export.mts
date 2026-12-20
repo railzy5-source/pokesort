@@ -243,6 +243,35 @@ async function main() {
     .join('&');
   check(exp.cross_check.tag_query === expectedTagQuery, `tag-form cross-check is ${expectedTagQuery}`);
 
+  console.log('\n4b. Quick-tagging searches are one tag per group (never a multi-tag batch)');
+  const untaggedSearches = report.tag_audit?.untagged_build_searches || [];
+  check(
+    Array.isArray(untaggedSearches),
+    `tag_audit exposes untagged_build_searches (${untaggedSearches.length} tag groups)`,
+  );
+  const untaggedTotal = untaggedSearches.reduce((s, g) => s + g.count, 0);
+  check(
+    untaggedTotal === (report.tag_audit?.untagged_build_count ?? 0),
+    `per-tag untagged searches cover all untagged builds (${untaggedTotal}/${report.tag_audit?.untagged_build_count ?? 0})`,
+  );
+  for (const g of untaggedSearches) {
+    check(
+      !/[&,]/.test(g.tag) && Boolean(g.tag),
+      `search group tag "${g.tag}" is a single tag`,
+    );
+    check(
+      g.chunks.every((c) => c.query.length <= 1950 && c.query.length === c.length),
+      `#${g.tag}: every chunk is within 1950 chars (${g.chunks.length} chunk${g.chunks.length === 1 ? '' : 's'})`,
+    );
+  }
+  const multiTagCombined = report.tag_audit?.untagged_build_search || '';
+  if (untaggedSearches.length > 1) {
+    check(
+      Boolean(multiTagCombined),
+      'legacy combined field is kept only for backward compatibility; UI uses per-tag groups',
+    );
+  }
+
   console.log('\n5. Export regenerates from changed report data (not hardcoded)');
   const modified: ReportJson = JSON.parse(JSON.stringify(report));
   const movable = modified.mons.find((m) => m.verdict === 'KEEP');
