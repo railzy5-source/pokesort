@@ -123,7 +123,10 @@ const stripEvidence = (raw: any) => {
   }
   return raw;
 };
-const run = (raw: any, data?: any): any => analyzePgsExport(raw, {}, data || buildOfflineFallbackData());
+// This test uses the offline snapshot only as a data source; the offline TRANSFER block is covered by
+// test-offline-fallback-safety, so turn it off here to keep testing Mega logic with the old verdict routing.
+const run = (raw: any, data?: any): any =>
+  analyzePgsExport(raw, {}, data || buildOfflineFallbackData(), undefined, undefined, { offlineFallback: false });
 const slotMegas = (rep: any) => rep.raid_teams.filter((t: any) => t.mega).map((t: any) => `${t.type}:${t.mega.name}`);
 
 // 1. As exported: every Mega on a team really has that form unlocked

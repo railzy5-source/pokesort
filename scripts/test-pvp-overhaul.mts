@@ -150,12 +150,13 @@ async function main() {
     const { report } = await runFullAnalysis(raw, null, { useOfflineFallbackOnly: true });
 
     check(
-      Array.isArray(report.priority.gl) && Array.isArray(report.priority.ul),
-      `report.priority separates gl (${report.priority.gl?.length ?? 0}) and ul (${report.priority.ul?.length ?? 0})`,
+      Array.isArray(report.priority.gl) &&
+        !('ml' in report.priority) &&
+        !('ul' in report.priority),
+      `report.priority has gl (${report.priority.gl?.length ?? 0}) and no retired ml/ul keys`,
     );
     const glBad = (report.priority.gl || []).filter((r) => /ultra/i.test(r.league));
-    const ulBad = (report.priority.ul || []).filter((r) => !/ultra/i.test(r.league));
-    check(glBad.length === 0 && ulBad.length === 0, 'GL and UL priority lists have zero cross-league bleed');
+    check(glBad.length === 0, 'GL priority list has zero Ultra League bleed');
 
     const cfg = buildMergedConfig();
     const remote = buildOfflineFallbackData();
