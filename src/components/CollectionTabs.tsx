@@ -912,24 +912,37 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const availableLeagues: { id: string; label: string }[] = [
     { id: '1500', label: 'Great (1500)' },
   ];
-  const cupRankingLoaded = useMemo(() => {
-    const out: Record<string, boolean> = {};
+  const cupState = useMemo(() => {
+    const out: Record<string, { loaded: boolean; requested: boolean; active: boolean }> = {};
     for (const c of report?.settings?.available_cups || []) {
-      out[c.key] = c.ranking_loaded !== false;
+      out[c.key] = {
+        loaded: c.ranking_loaded !== false,
+        requested: c.ranking_requested !== false,
+        active: Boolean(c.active_this_season),
+      };
     }
     for (const c of report?.cups || []) {
-      if (out[c.key] === undefined) out[c.key] = c.ranking_loaded !== false;
+      const prev = out[c.key];
+      out[c.key] = {
+        loaded: c.ranking_loaded !== false,
+        requested: c.ranking_requested !== false,
+        active: Boolean(c.active) || (prev?.active && c.ranking_requested === false),
+      };
     }
     return out;
   }, [report]);
   const availableCups: { id: string; label: string; noData: boolean }[] = Object.values(BASE_CUPS)
     .map((def) => {
-      const noData = cupRankingLoaded[def.key] === false;
+      const st = cupState[def.key];
+      const loaded = st ? st.loaded : true;
+      const requested = st ? st.requested : true;
+      const noData = !loaded && requested;
+      const active = st ? st.active : Boolean(def.active_this_season);
       return {
         id: def.key,
         noData,
         label: `${def.title} (${def.cap}) · ${
-          noData ? 'no ranking data' : def.active_this_season ? 'active' : 'inactive'
+          noData ? 'no ranking data' : active ? 'active' : 'inactive'
         }`,
       };
     })
@@ -1003,7 +1016,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     pvp: {
       ...pvpCfg,
       leagues: ['1500'],
-      cups: cups.filter((c) => c in BASE_CUPS && cupRankingLoaded[c] !== false),
+      cups: cups.filter((c) => c in BASE_CUPS),
     },
     raid: { ...raidCfg, min_iv_pct: raidMinIv, min_atk_iv: raidMinAtk },
     max_battle: { ...maxCfg, respect_current_fast_move: respectFast },
@@ -1088,16 +1101,15 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 <button
                   key={c.id}
                   type="button"
-                  disabled={c.noData}
                   title={
                     c.noData
-                      ? 'PvPoke ranking file failed to load (404 or empty). This cup is not evaluated, so toggling it does nothing.'
-                      : undefined
+                      ? 'PvPoke ranking file failed to load (404 or empty). This cup is not active. Apply & Re-run will try to load it again.'
+                      : 'Turn this cup on, then click Apply & Re-run to load its PvPoke ranking file.'
                   }
                   onClick={() => toggleCup(c.id)}
                   className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
                     c.noData
-                      ? 'cursor-not-allowed border-amber-300 bg-amber-50 text-amber-700 opacity-80 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-300'
+                      ? 'border-amber-300 bg-amber-50 text-amber-700 opacity-80 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-300'
                       : on
                       ? 'border-teal-500 bg-teal-500/12 text-teal-800 dark:text-teal-300'
                       : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-400'
