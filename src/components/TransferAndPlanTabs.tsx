@@ -332,14 +332,24 @@ export const TransferTab: React.FC<TransferTabProps> = ({
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
-              {tagAudit.untagged_build_search && (
-                <button
-                  type="button"
-                  onClick={() => copySearch(tagAudit.untagged_build_search, 'untagged BUILD search')}
-                  className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:border-teal-500 dark:border-slate-700 dark:text-slate-200"
-                >
-                  <Copy className="h-3 w-3" /> Copy Untagged Builds ({tagAudit.untagged_build_count})
-                </button>
+              {(tagAudit.untagged_build_searches || []).map((group) =>
+                group.chunks.map((ch, idx) => (
+                  <button
+                    key={`${group.tag}-${ch.index}`}
+                    type="button"
+                    onClick={() =>
+                      copySearch(
+                        ch.query,
+                        `${group.tag} untagged search${group.chunks.length > 1 ? ` ${idx + 1}/${group.chunks.length}` : ''}`,
+                      )
+                    }
+                    className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:border-teal-500 dark:border-slate-700 dark:text-slate-200"
+                    title={`Search all untagged ${group.tag} builds (${ch.count} of ${group.count})`}
+                  >
+                    <Copy className="h-3 w-3" /> Tag {group.tag} ({ch.count}
+                    {group.chunks.length > 1 ? ` · ${idx + 1}/${group.chunks.length}` : ''})
+                  </button>
+                )),
               )}
               {tagAudit.transfer_tagged_search && (
                 <button
