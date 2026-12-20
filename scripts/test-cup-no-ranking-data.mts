@@ -112,5 +112,30 @@ check(cc?.candidate_count > 0 && cc?.candidates.length > 0, `color shows candida
 check((repColor.settings.cups || []).includes('color'), 'settings.cups lists color when data loads');
 check(avail('color')?.ranking_loaded === false, 'original report still marks color missing (no regression)');
 
+console.log('\n6. Inactive cups are not labeled no ranking data before request');
+const baseColor = cupOf(baseline, 'color');
+check(baseColor?.ranking_status === 'not_requested', 'inactive color has ranking_status: not_requested');
+check(baseColor?.ranking_requested === false, 'inactive color has ranking_requested: false');
+check(baseColor?.ranking_loaded === false, 'inactive color has ranking_loaded: false');
+check(baseColor?.active === false, 'inactive color is not active');
+check(baseColor?.missing_fields.includes('ranking_not_requested'), 'inactive color lists ranking_not_requested');
+check(!baseColor?.missing_fields.includes('ranking_file'), 'inactive color does not list ranking_file as missing');
+check(
+  baseColor?.notes.some((n: string) => /not requested yet/i.test(n)),
+  'inactive color note says the ranking file is not requested yet',
+);
+const baseAvailColor = (baseline.settings.available_cups || []).find((c: any) => c.key === 'color');
+check(baseAvailColor?.ranking_requested === false, 'available_cups marks inactive color ranking_requested: false');
+check(baseAvailColor?.ranking_loaded === false, 'available_cups marks inactive color ranking_loaded: false');
+const dElectric: any = JSON.parse(JSON.stringify(d));
+dElectric.cupRanks.electric = JSON.parse(JSON.stringify(d.cupRanks.fantasy));
+const repElectric = run(dElectric, ['fantasy', 'electric']);
+const ec = cupOf(repElectric, 'electric');
+check(ec?.active === true, 'turning on inactive electric cup activates it when its ranking file loads');
+check(ec?.ranking_requested === true, 'active electric cup reports ranking_requested: true');
+check(ec?.candidate_count > 0, 'active electric cup shows candidates');
+const availElectric = (repElectric.settings.available_cups || []).find((c: any) => c.key === 'electric');
+check(availElectric?.ranking_loaded === true, 'available_cups marks electric ranking_loaded: true after load');
+
 console.log(fails ? `\n${fails} FAILED` : '\nAll checks passed');
 process.exit(fails ? 1 : 0);
