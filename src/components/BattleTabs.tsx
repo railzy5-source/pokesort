@@ -1092,11 +1092,92 @@ export const PvpTab: React.FC<BattleTabProps> = ({ report, onInspectId, onNotify
                   <div>
                     Every eligible specimen enters the search. IV rank and species rank do not remove a Pokémon. No viable combination is pruned.
                   </div>
+                  {lg.search_diagnostics.display_note && (
+                    <div className="mt-2 rounded border border-teal-500/30 bg-teal-500/5 p-2 text-[10px] text-slate-700 dark:text-slate-200">
+                      {lg.search_diagnostics.display_note}
+                    </div>
+                  )}
+                  {(lg.search_diagnostics.funnel || []).length > 0 && (
+                    <div className="mt-2">
+                      <div className="font-semibold">Search funnel (exact surviving counts)</div>
+                      {(lg.search_diagnostics.funnel || []).map((f, i) => (
+                        <div key={i} className="flex flex-wrap justify-between gap-2 border-t border-slate-200/70 py-0.5 dark:border-slate-800/70">
+                          <span className="font-mono">{f.stage}</span>
+                          <span>
+                            <b>{f.count.toLocaleString()}</b>
+                            {f.note ? ` — ${f.note}` : ''}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="mt-2">
+                    Quality-passing teams retained from the full search:{' '}
+                    <b>{lg.search_diagnostics.quality_candidates_retained_for_selection ?? 0}</b> · detailed candidates scored:{' '}
+                    <b>{lg.search_diagnostics.detailed_candidates_scored ?? 0}</b> · rejected by diversity filtering:{' '}
+                    <b>{lg.search_diagnostics.rejected_by_diversity ?? 0}</b> · rejected by other rules:{' '}
+                    <b>{lg.search_diagnostics.rejected_by_other ?? 0}</b> · selected:{' '}
+                    <b>{lg.search_diagnostics.selected_recommendations ?? 0}</b> of limit{' '}
+                    <b>{lg.search_diagnostics.recommendation_limit ?? 0}</b> · limit filled:{' '}
+                    <b>{lg.search_diagnostics.recommendation_limit_filled ? 'yes' : 'no'}</b> · unoccupied slots:{' '}
+                    <b>{lg.search_diagnostics.unoccupied_recommendation_slots ?? 0}</b> · remaining candidates that could fill an unoccupied slot:{' '}
+                    <b>{lg.search_diagnostics.candidates_remaining_that_could_fill ?? 0}</b>
+                  </div>
+                  {(lg.search_diagnostics.rejected_by_other_rules || []).length > 0 && (
+                    <div className="mt-1">
+                      <span className="font-semibold">Other rejection rules:</span>{' '}
+                      {(lg.search_diagnostics.rejected_by_other_rules || []).map((r, i) => (
+                        <span key={i}>
+                          {i > 0 ? ' · ' : ''}
+                          {r.reason}: <b>{r.count.toLocaleString()}</b>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="mt-1">
+                    Rejected by build cost or affordability: <b>{lg.search_diagnostics.rejected_by_cost ?? 0}</b> · rejected for missing or
+                    unavailable moves: <b>{lg.search_diagnostics.rejected_by_moves ?? 0}</b> · rejected by quality threshold:{' '}
+                    <b>{lg.search_diagnostics.rejected_by_quality_threshold ?? 0}</b>
+                  </div>
+                  {(lg.search_diagnostics.recommendation_categories || []).length > 0 && (
+                    <div className="mt-1">
+                      Final recommendation categories:{' '}
+                      {(lg.search_diagnostics.recommendation_categories || [])
+                        .map((cat, i) => (
+                          <span key={i}>
+                            {i > 0 ? ' · ' : ''}
+                            <b>{cat.tag}</b> ({cat.count})
+                          </span>
+                        ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              {lg.candidate_diagnostics.cup_eligible_excluded && (
+                <div className="mt-2 rounded border border-amber-500/30 bg-amber-500/5 p-2 text-[10px] text-slate-700 dark:text-slate-200">
+                  <div>
+                    <b>Cup-eligible but not in the candidate pool: {lg.candidate_diagnostics.cup_eligible_excluded.total}</b>
+                    {' — '}
+                    {Object.entries(lg.candidate_diagnostics.cup_eligible_excluded.by_stage || {})
+                      .map(([stage, count]) => `${stage}: ${count}`)
+                      .join(' · ') || 'none'}
+                  </div>
+                  <div className="mt-1">
+                    Deliberate verdict exclusions (TRADE / TRANSFER / REVIEW):{' '}
+                    {['TRADE', 'TRANSFER', 'REVIEW']
+                      .map((v) => `${v} ${lg.candidate_diagnostics?.cup_eligible_excluded?.by_verdict?.[v] ?? 0}`)
+                      .join(' · ')}
+                  </div>
+                  <div className="mt-1">
+                    TRADE, TRANSFER and REVIEW are deliberate out-of-play verdicts: these Pokémon are excluded from team building by verdict,
+                    not because they are underpowered. Cup-eligible Pokémon missing ranking data or failing an evolution CP check appear under
+                    no_ranking_entry and entry_ineligible instead.
+                  </div>
                 </div>
               )}
               <div className="mt-2 text-[10px] text-slate-500">
                 This list covers every Pokémon in the export. “Candidate pool” means the full eligible pool. Every eligible Pokémon is used in team
-                combinations when at least 3 eligible Pokémon exist.
+                combinations when at least 3 eligible Pokémon exist. Cup eligibility uses the fielded form (the specimen or its allowed evolution).
               </div>
               <div className="mt-2 max-h-96 overflow-auto rounded border border-slate-200 dark:border-slate-800">
                 <table className="w-full min-w-[720px] border-collapse text-left">
@@ -1104,6 +1185,7 @@ export const PvpTab: React.FC<BattleTabProps> = ({ report, onInspectId, onNotify
                     <tr>
                       <th className="px-2 py-1">Pokémon</th>
                       <th className="px-2 py-1">CP / IV</th>
+                      <th className="px-2 py-1">Verdict</th>
                       <th className="px-2 py-1">Cup eligible</th>
                       <th className="px-2 py-1">Candidate pool</th>
                       <th className="px-2 py-1">Ranks</th>
@@ -1127,6 +1209,7 @@ export const PvpTab: React.FC<BattleTabProps> = ({ report, onInspectId, onNotify
                           <td className="px-2 py-1 font-mono whitespace-nowrap">
                             {e.cp} · {e.iv}
                           </td>
+                          <td className="px-2 py-1 whitespace-nowrap">{e.verdict}</td>
                           <td className="px-2 py-1 whitespace-nowrap">{e.cup_eligible ? 'Yes' : 'No'}</td>
                           <td className="px-2 py-1 whitespace-nowrap">
                             {e.in_candidate_pool ? `Yes · #${e.pool_rank}` : 'No'}
@@ -1440,6 +1523,161 @@ export const PvpTab: React.FC<BattleTabProps> = ({ report, onInspectId, onNotify
                 : `Not enough distinct PvP-eligible species in ${lg.league} to build 3-mon squads yet.`}
             </div>
           )}
+        </div>
+      )}
+
+      {subTab === 'teams' && lg && (lg.alternative_builds?.length || 0) > 0 && (
+        <div className="space-y-3">
+          <div className="rounded-xl border border-slate-200/80 bg-white p-4 dark:border-slate-800/90 dark:bg-[#0F1B28]">
+            <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+              Alternative Builds
+            </h2>
+            <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
+              These are separate from the primary recommendations. They are not counted in the primary recommendation count and do not affect primary selection or ranking. Each alternative shares at most two Pokémon with a primary team and is deduplicated by fielded member set. Metrics below are individual 1v1 matchup calculations and role scores, not full 3v3 battle results.
+            </p>
+          </div>
+          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+            {(lg.alternative_builds || []).map((alt) => {
+              const diffLabel = `${alt.score_difference >= 0 ? '+' : ''}${alt.score_difference.toFixed(1)}`;
+              return (
+                <div
+                  key={alt.n}
+                  className="rounded-xl border border-slate-200/80 bg-white p-5 dark:border-slate-800/90 dark:bg-[#0F1B28]"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                        Alternative {alt.n} for Team {alt.primary_team_n}
+                      </h3>
+                      <div className="mt-1 text-[11px] text-slate-500">
+                        Shared core: {alt.shared_members.join(' + ') || 'none'}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-slate-500">
+                        Changed: {alt.replaced_members.join(', ') || '—'} → {alt.changed_members.join(', ') || '—'}
+                      </div>
+                    </div>
+                    <span className="shrink-0 text-right font-mono text-xs font-bold text-teal-700 dark:text-teal-300">
+                      Overall {alt.score} pts
+                      <div className="text-[10px] font-normal text-slate-500">
+                        {diffLabel} vs Team {alt.primary_team_n} ({alt.primary_score})
+                      </div>
+                      <div className="text-[10px] font-normal text-slate-500">
+                        Quality rank {alt.quality_rank}
+                      </div>
+                    </span>
+                  </div>
+
+                  {alt.highlights.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1">
+                      {alt.highlights.map((highlight) => (
+                        <span
+                          key={highlight}
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                            highlight.startsWith('Warning')
+                              ? 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                              : 'bg-teal-500/10 text-teal-700 dark:text-teal-300'
+                          }`}
+                        >
+                          {highlight}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="mt-2 grid grid-cols-2 gap-2 text-center font-mono text-[10px]">
+                    <div className="rounded border border-slate-200 bg-slate-50/70 p-1.5 dark:border-slate-800 dark:bg-slate-900/50">
+                      <div className="text-slate-500">Weighted Matchup Quality</div>
+                      <b>{alt.weighted_matchup_quality_pct}%</b>
+                    </div>
+                    <div className="rounded border border-slate-200 bg-slate-50/70 p-1.5 dark:border-slate-800 dark:bg-slate-900/50">
+                      <div className="text-slate-500">Meta Coverage</div>
+                      <b>{alt.meta_coverage_answered}/{alt.meta_coverage_total} ({alt.meta_coverage_pct}%)</b>
+                    </div>
+                  </div>
+
+                  <div className="mt-2 text-[11px] text-slate-600 dark:text-slate-300">
+                    <div>
+                      <b>Uncovered meta threats:</b>{' '}
+                      {alt.uncovered_meta_threats.length > 0
+                        ? alt.uncovered_meta_threats.map((w) => `${w.name} (#${w.rank})`).join(', ')
+                        : 'none'}
+                    </div>
+                    <div className="mt-1">
+                      <b>New answers vs primary:</b>{' '}
+                      {alt.new_answers.length > 0
+                        ? alt.new_answers.map((w) => `${w.name} (#${w.rank})`).join(', ')
+                        : 'none'}
+                    </div>
+                    <div className="mt-1">
+                      <b>Lost answers vs primary:</b>{' '}
+                      {alt.lost_answers.length > 0
+                        ? alt.lost_answers.map((w) => `${w.name} (#${w.rank})`).join(', ')
+                        : 'none'}
+                    </div>
+                  </div>
+
+                  <div className="mt-2">
+                    <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                      Shield results — individual 1v1 simulations (any member wins; not 3v3)
+                    </div>
+                    <div className="mt-1 grid grid-cols-3 divide-x divide-slate-200 rounded-lg border border-slate-200/80 bg-slate-50/70 py-1.5 text-center font-mono text-[11px] dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900/50">
+                      <div>
+                        <span className="text-slate-500">0v0 </span>
+                        <b>{alt.battle_win_0v0}%</b>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">1v1 </span>
+                        <b>{alt.battle_win_1v1}%</b>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">2v2 </span>
+                        <b>{alt.battle_win_2v2}%</b>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 border-t border-slate-100 pt-2 text-[11px] dark:border-slate-800">
+                    <div className="font-semibold text-slate-700 dark:text-slate-200">
+                      Role order: {alt.role_order.join(' / ')} · Role total {alt.role_total}
+                    </div>
+                    <div className="mt-1 divide-y divide-slate-100 dark:divide-slate-800">
+                      {alt.members.map((m) => (
+                        <div key={`${m.id}-${m.role}`} className="flex items-center justify-between gap-2 py-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {roleBadge(m.role as 'lead' | 'safe_swap' | 'closer', m.win_switch)}
+                            {m.id ? (
+                              <button
+                                type="button"
+                                onClick={() => onInspectId(m.id)}
+                                className="text-left font-semibold text-slate-900 hover:text-teal-600 dark:text-slate-100 dark:hover:text-teal-400"
+                              >
+                                {m.name}
+                              </button>
+                            ) : (
+                              <span className="font-semibold text-slate-900 dark:text-slate-100">{m.name}</span>
+                            )}
+                          </div>
+                          <span className="shrink-0 font-mono text-[10px] text-slate-600 dark:text-slate-300">
+                            {m.role.replace(/_/g, ' ')} score {m.role_score} · switch {m.win_switch}%
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {alt.members.some((m) => m.unique_wins.length > 0) && (
+                    <div className="mt-2 text-[10px] text-slate-500">
+                      Unique wins:{' '}
+                      {alt.members
+                        .filter((m) => m.unique_wins.length > 0)
+                        .map((m) => `${m.name}: ${m.unique_wins.join(', ')}`)
+                        .join(' · ')}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
 
