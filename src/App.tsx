@@ -15,6 +15,7 @@ import {
   LayoutDashboard,
   Medal,
   Moon,
+  Search,
   Shield,
   Sliders,
   Sparkles,
@@ -40,6 +41,7 @@ import { PokemonInspectorDrawer } from './components/PokemonInspectorDrawer';
 import { PokeballMark } from './components/PokemonVisuals';
 import { OverviewTab, TodayTab } from './components/TodayAndOverviewTabs';
 import { BuddyEggsTab, TradeMatcherTab } from './components/TradeBuddyEggTab';
+import { SearchStringsTab } from './components/SearchStringsTab';
 import { BuildPlanTab, PowerTab, TransferTab } from './components/TransferAndPlanTabs';
 import { UploadWorkbench } from './components/UploadWorkbench';
 import { downloadFile, formatNum, type TabKey } from './components/uiTokens';
@@ -107,6 +109,7 @@ const NAV_GROUPS: { id: NavGroupId; label: string; tabs: NavTabDef[] }[] = [
     tabs: [
       { key: 'mons', label: 'All Pokémon', icon: Grid },
       { key: 'trade', label: 'Trade & Lucky', icon: ArrowLeftRight },
+      { key: 'searches', label: 'Tag Searches', icon: Search },
       { key: 'buddy', label: 'Buddy & Eggs', icon: Egg },
       { key: 'showcase', label: 'Showcase', icon: Trophy },
       { key: 'depth', label: 'Collection', icon: Layers },
@@ -647,10 +650,11 @@ export default function App() {
                   role="alert"
                   className="mb-4 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm text-amber-900 dark:text-amber-200"
                 >
-                  <div className="font-bold">These results use the built-in offline data</div>
+                  <div className="font-bold">These results use the built-in offline data — the transfer list is blocked</div>
                   <p className="mt-1 text-xs">
                     The offline data is a small, partly out-of-date copy. Move advice, rankings, evolution costs and Max/Raid picks can be
-                    wrong. Connect to the internet, untick the offline option and run it again for accurate results.
+                    wrong. No Pokémon is marked TRANSFER in offline mode. Do not transfer anything from these results. Connect to the
+                    internet, untick the offline option and run it again for accurate results.
                   </p>
                 </div>
               )}
@@ -731,6 +735,9 @@ export default function App() {
                   onNotify={notify}
                 />
               )}
+              {activeTab === 'searches' && (
+                <SearchStringsTab report={report} onNotify={notify} />
+              )}
               {activeTab === 'buddy' && (
                 <BuddyEggsTab
                   report={report}
@@ -766,6 +773,7 @@ export default function App() {
                 <SettingsTab
                   userCfg={effectiveUserCfg}
                   hasRawExport={Boolean(rawExport)}
+                  report={report}
                   onApplyAndRerun={handleApplySettings}
                   onNotify={notify}
                 />
