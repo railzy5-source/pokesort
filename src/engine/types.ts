@@ -175,6 +175,8 @@ export interface PogoConfig {
   protect_legendary_tags: boolean;
   /** Protect XXL size (Showcase contender). */
   protect_xxl: boolean;
+  /** Let Rare Candy / Rare Candy XL substitute for unknown per-species candy balances. Off by default. */
+  allow_rare_candy_substitute?: boolean;
   /** Hard IV % floor that always keeps a mon even when no other rule matches (was 97.7 hard-coded). */
   protect_iv_trophy_pct: number;
   keep_copies: number;
@@ -192,7 +194,6 @@ export interface PogoConfig {
     relevant_species_top: Record<string, number>;
     prefer_shadow_rankings: boolean;
     builds_per_species_league: Record<string, number>;
-    master_min_iv_pct: number;
     min_composite: number;
   };
   raid: {
@@ -434,6 +435,8 @@ export interface RemoteGameData {
   groups: Record<number, PvPokeRankingEntry[]>;
   cupRanks: Record<string, PvPokeRankingEntry[]>;
   cupGroups: Record<string, PvPokeRankingEntry[]>;
+  /** Cups whose PvPoke ranking file failed to load (404 / network error / empty), keyed by cup key. */
+  cupRankingMissing?: Record<string, string>;
   pveMoves: Record<string, PveMoveRecord>;
   pveOk: boolean;
   /** Real evolution candy costs + requirements from the game master, keyed 'from|to'. Missing = use the built-in table. */
@@ -515,6 +518,9 @@ export interface CupReportEntry {
   evaluable: boolean;
   missing_fields: string[];
   notes: string[];
+  /** True only when the cup's PvPoke ranking data really loaded. */
+  ranking_loaded: boolean;
+  ranking_status: 'loaded' | 'no_ranking_data';
   evaluated_count: number;
   candidate_count: number;
   candidates: CupCandidateRow[];
@@ -657,6 +663,8 @@ export interface MonModel {
   verdict: VerdictType;
   role: string;
   why_keep: string;
+  /** Set when TRANSFER was downgraded to REVIEW because the game data is an offline fallback. */
+  offline_transfer_blocked?: boolean;
   power_up_to: number | null;
   build_cp: number | null;
   evolve_to: string;
@@ -805,6 +813,8 @@ export interface ReportMon {
   manual_override?: 'keep' | 'transfer' | null;
   wait_cd_move?: string | null;
   wait_cd_reason?: string;
+  /** True when TRANSFER was downgraded to REVIEW because the game data is an offline fallback. */
+  offline_transfer_blocked?: boolean;
 }
 
 export interface TeamMemberReport {
@@ -1869,6 +1879,10 @@ export interface ReportJson {
     pve_model: string;
     source: string;
     sorter: string;
+    /** True when the report used offline fallback data instead of live/cached game data. */
+    offline_fallback: boolean;
+    /** Number of TRANSFER verdicts downgraded to REVIEW because of offline fallback data. */
+    transfer_blocked: number;
   };
   counts: {
     verdicts: Record<string, number>;
@@ -1918,9 +1932,7 @@ export interface ReportJson {
     };
   };
   priority: {
-    ml: PriorityEntry[];
     gl?: PriorityEntry[];
-    ul?: PriorityEntry[];
     glul: PriorityEntry[];
     dn: PriorityEntry[];
     spend_first?: PriorityEntry[];
@@ -1995,6 +2007,7 @@ export interface ReportJson {
         view_a?: RaidTeamTypeBlock['view_a'];
         view_b?: RaidTeamTypeBlock['view_b'];
         mega_candidates_not_unlocked?: RaidTeamTypeBlock['mega_candidates_not_unlocked'];
+        after_powerup?: RaidTeamTypeBlock['after_powerup'];
         after_investment?: RaidTeamTypeBlock['after_investment'];
         mega: RaidTeamTypeBlock['mega'];
         mega_candidate?: RaidTeamTypeBlock['mega_candidate'];
@@ -2260,6 +2273,7 @@ export interface ReportJson {
       active_this_season: boolean;
       mega_allowed: boolean;
       theme_rule: CupThemeRule;
+      ranking_loaded: boolean;
     }[];
     user_cfg: Record<string, unknown>;
   };

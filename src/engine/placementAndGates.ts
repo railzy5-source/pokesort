@@ -39,6 +39,16 @@ import {
   spName,
 } from './pveModel';
 import { evaluatePvpBattleMatrix } from './battleSim';
+import {
+  canUseGuaranteed2019Stock,
+  isGuaranteedLuckyOpen,
+  isGuaranteedLuckyYear,
+} from './luckyTradeRules';
+import {
+  isKnownBackgroundCard,
+  isRareCostumeForm,
+  matchBackgroundAllowlist,
+} from './eventProtection';
 import type {
   CupDef,
   MonModel,
@@ -74,6 +84,10 @@ export interface MonAux {
   gate_review_kinds: Set<string>;
   iv_hi: boolean;
   variant_common_transfer: '' | 'form' | 'duplicate';
+  /** Background card id not in the data table: keep with REVIEW note instead of TRANSFER. */
+  unrecognised_background: boolean;
+  /** Costume form not in the rare/common data tables: keep with REVIEW note instead of TRANSFER. */
+  unrecognised_costume: boolean;
   species_rank: number | null;
   species_rank_league: string;
   verdict_priority: number;
@@ -98,6 +112,8 @@ export function getAux(auxMap: Map<string, MonAux>, m: MonModel): MonAux {
       gate_review_kinds: new Set<string>(),
       iv_hi: false,
       variant_common_transfer: '',
+      unrecognised_background: false,
+      unrecognised_costume: false,
       species_rank: null,
       species_rank_league: '',
       verdict_priority: 99,
@@ -194,12 +210,7 @@ const EXTRA_DUPLICATE_NO_TRADE_FORMS = new Set([
   'sinisteaphalloween202601',
 ]);
 
-function isRareCostumeVariant(m: MonModel): boolean {
-  const form = normStr(m.form_name || '');
-  return /^(espeongofest2024sscarf|umbreongofest2024mscarf|pikachugofest2024[sm]tiara|pikachutshirt03|pikachuhalloween2026|zubathalloween202601|charmandergoggles2026|pikachuanniversary2026singapore01|pikachuglasshelmet2026|pikachuvisor2026|spinda0[35]|unown[a-z]+|flabebe[a-z]+|minior[a-z]+|sinistea.*|furfrou(?!natural)[a-z]+)$/.test(
-    form,
-  );
-}
+// Rare costume forms and background allowlist live in eventProtection.ts (data-driven).
 
 function hasStrongVariantKeep(m: MonModel): boolean {
   return m.protect.some(
@@ -250,8 +261,10 @@ export function applyVariantRules(
     const formLow = normStr(bucket[0]?.form_name || '');
     const isCommonForm = tightens && COMMON_FORM_TRANSFER_FORMS.has(formLow);
     const isNoTradeSpare = tightens && EXTRA_DUPLICATE_NO_TRADE_FORMS.has(formLow);
-    const isCommonCostume =
-      tag === 'costume' && !isCommonForm && !isNoTradeSpare && !isRareCostumeVariant(bucket[0]);
+    const isRareCostume =
+      tag === 'costume' && !isCommonForm && !isNoTradeSpare && isRareCostumeForm(bucket[0]?.form_name || '');
+    const isUnknownCostume =
+      tag === 'costume' && !isCommonForm && !isNoTradeSpare && !isRareCostume;
 
     bucket.forEach((m, idx) => {
       const inKeep = idx < keepN;
@@ -273,16 +286,12 @@ export function applyVariantRules(
         else if (inTrade) getAux(auxMap, m).variant_common_transfer = 'duplicate';
         return;
       }
-      if (isCommonCostume) {
-        if (inKeep) {
-          keepTags.get(m.uid)!.add(tag);
-        } else if (inTrade) {
-          if (!m.is_shiny) {
-            getAux(auxMap, m).variant_common_transfer = 'duplicate';
-          } else {
-            tradeTags.get(m.uid)!.add(tag);
-          }
-        }
+      if (isUnknownCostume) {
+        // New / unlisted costume form: keep it for review instead of treating it as common transfer stock.
+        getAux(auxMap, m).unrecognised_costume = true;
+        const note = 'Unrecognised costume — verify before transfer.';
+        if (!m.warnings.includes(note)) m.warnings.push(note);
+        if (inKeep) keepTags.get(m.uid)!.add(tag);
         return;
       }
       if (inKeep) keepTags.get(m.uid)!.add(tag);
@@ -888,39 +897,6 @@ export function applyGymGate(
 // ============================================================
 const MEMORABLE_CP = new Set([420, 666, 777, 1337, 2000, 2500, 3000, 4000]);
 
-/** Background card ids and species that have real trade or collection value. */
-function backgroundEntryHasValue(m: MonModel): boolean {
-  const card = String(m.location_card || '');
-  const sid = String(m.species?.speciesId || '').toLowerCase();
-  const legendary = Boolean(m.species?.tags?.some((t) => t === 'legendary'));
-  switch (card) {
-    case '336':
-      return sid === 'pikachu' && m.is_costume;
-    case '418':
-      return sid === 'lapras' && m.is_shiny;
-    case '241':
-      return sid === 'articuno' && m.is_shiny;
-    case '8':
-      return sid === 'duskull' && (m.is_shiny || m.is_costume);
-    case '340':
-      return sid === 'cubone' && m.is_costume;
-    case '419':
-      return sid === 'hawlucha';
-    case '407':
-      return sid === 'mewtwo' && m.a === 15 && m.d === 15 && m.s === 15;
-    case '224':
-      return sid === 'delphox' && Boolean(m.mega_sid);
-    case '420':
-      return legendary || (sid === 'duraludon' && m.is_gigantamax);
-    case '426':
-      return legendary;
-    case '213':
-      return m.is_shiny && (sid === 'nickit' || sid === 'pawniard');
-    default:
-      return false;
-  }
-}
-
 export function classifyMons(
   mons: MonModel[],
   dex: Dex,
@@ -940,7 +916,6 @@ export function classifyMons(
   ) as Record<string, CupDef>;
   const protectIvPct = Number(cfg.protect_iv_pct ?? 92);
   const ivProtectMaxPerSp = Number(cfg.iv_protect_max_per_species ?? 2);
-  const masterMinIvPct = Number(cfg.pvp?.master_min_iv_pct ?? 93);
   const minComposite = Number(cfg.pvp?.min_composite ?? 1220);
   const maxSpeciesRank = 200;
   const ageKeepYears = new Set(cfg.age_keep_years || [2016]);
@@ -955,6 +930,9 @@ export function classifyMons(
   const lucky2019Stock = new Set(
     (cfg.trade?.lucky_2019_stock || []).map((x) => `${String(x.sid).toLowerCase()}|${x.iv}`),
   );
+  // 2019 catches may use the account's explicit remaining guaranteed trades, capped by that count.
+  const guaranteedLuckyOpen = isGuaranteedLuckyOpen(guaranteedLuckyRemaining);
+  let guaranteedLucky2019Used = 0;
   const weakBackgroundUids = new Set<string>();
 
   // 1. Protections
@@ -1000,8 +978,13 @@ export function classifyMons(
       }
     }
     if (m.location_card && cfg.protect_location_card) {
-      if (backgroundEntryHasValue(m)) m.protect.push('background');
-      else weakBackgroundUids.add(m.uid);
+      if (matchBackgroundAllowlist(m)) m.protect.push('background');
+      else if (!isKnownBackgroundCard(m.location_card)) {
+        // New / unlisted background card id: keep it for review instead of transferring it.
+        getAux(auxMap, m).unrecognised_background = true;
+        const note = 'Unrecognised background — verify before transfer.';
+        if (!m.warnings.includes(note)) m.warnings.push(note);
+      } else weakBackgroundUids.add(m.uid);
     }
     if (cfg.protect_origin_events) {
       if (m.origin_events.length > 0) m.protect.push('origin_event');
@@ -1092,7 +1075,6 @@ export function classifyMons(
 
     for (const cap of caps) {
       let bestEntry: PvpEntry | null = null;
-      const isMaster = cap >= 10000;
 
       for (const d of desc) {
         const capPosMap = dex.pvpPos.get(cap);
@@ -1108,43 +1090,34 @@ export function classifyMons(
         const sp = dex.byId.get(d);
         if (!sp) continue;
 
-        const computedIvR = isMaster ? null : dex.ivRank(d, cap, m.a, m.d, m.s);
+        const computedIvR = dex.ivRank(d, cap, m.a, m.d, m.s);
         let ivRankNum = computedIvR ? computedIvR[0] : 4096;
         let targetLv = 50;
         let targetCp = computeCp(sp.baseStats, m.a, m.d, m.s, 50) ?? 0;
         let eligible = true;
         let ineligibleReason = '';
 
-        if (isMaster) {
-          const ivSum = m.a + m.d + m.s;
-          ivRankNum = Math.max(1, Math.round(((45 - ivSum) / 45) * 200) + 1);
-          if (m.iv_pct < masterMinIvPct) {
-            eligible = false;
-            ineligibleReason = `Master IV ${m.iv_pct}% < ${masterMinIvPct}%`;
-          }
+        const minCpAtL1 = computeCp(sp.baseStats, m.a, m.d, m.s, 1.0) ?? 0;
+        if (m.cp > cap) {
+          eligible = false;
+          ineligibleReason = `CP ${m.cp} already over ${cap}`;
+        } else if (minCpAtL1 > cap && d === m.species.speciesId) {
+          eligible = false;
+          ineligibleReason = `base CP exceeds ${cap}`;
         } else {
-          const minCpAtL1 = computeCp(sp.baseStats, m.a, m.d, m.s, 1.0) ?? 0;
-          if (m.cp > cap) {
+          const bestLvl = bestPvpLevel(sp.baseStats, cap, m.a, m.d, m.s);
+          if (!bestLvl) {
             eligible = false;
-            ineligibleReason = `CP ${m.cp} already over ${cap}`;
-          } else if (minCpAtL1 > cap && d === m.species.speciesId) {
-            eligible = false;
-            ineligibleReason = `base CP exceeds ${cap}`;
+            ineligibleReason = `cannot fit under ${cap} CP`;
           } else {
-            const bestLvl = bestPvpLevel(sp.baseStats, cap, m.a, m.d, m.s);
-            if (!bestLvl) {
+            targetLv = bestLvl[0];
+            targetCp = bestLvl[1];
+            if (m.level > targetLv + 0.01) {
               eligible = false;
-              ineligibleReason = `cannot fit under ${cap} CP`;
-            } else {
-              targetLv = bestLvl[0];
-              targetCp = bestLvl[1];
-              if (m.level > targetLv + 0.01) {
-                eligible = false;
-                ineligibleReason = `already L${m.level} > target L${targetLv}`;
-              } else if (ivRankNum > maxPvpIvRank) {
-                eligible = false;
-                ineligibleReason = `IV rank #${ivRankNum} > #${maxPvpIvRank}`;
-              }
+              ineligibleReason = `already L${m.level} > target L${targetLv}`;
+            } else if (ivRankNum > maxPvpIvRank) {
+              eligible = false;
+              ineligibleReason = `IV rank #${ivRankNum} > #${maxPvpIvRank}`;
             }
           }
         }
@@ -1510,9 +1483,7 @@ export function classifyMons(
         const cur2 = winnersBySidCap.get(cap2Key) || [];
 
         if (cur2.length < capLim2) {
-          const bWorthKeeping =
-            bestB.entry.iv_rank <= 150 ||
-            (bestB.entry.cap >= 10000 && bestB.mon.iv_pct >= masterMinIvPct);
+          const bWorthKeeping = bestB.entry.iv_rank <= 150;
           if (!bWorthKeeping) continue;
           const list1 = winnersBySidCap.get(cap1Key) || [];
           const idx1 = list1.indexOf(candA1);
@@ -1572,10 +1543,9 @@ export function classifyMons(
   applyMegaGate(mons, dex, cfg, auxMap);
   applyGymGate(mons, dex, cfg, auxMap);
 
-  // Track PvP leagues/Master IVs already covered by kept copies so surplus/over-cap
+  // Track PvP leagues already covered by kept copies so surplus/over-cap
   // inferior copies don't get stuck in REVIEW when a better copy is already kept.
   const coveredPvpSidCaps = new Set<string>(wonPvpSidCaps);
-  const bestKeptMasterIvBySid = new Map<string, number>();
   const raidMinDpsPct = Number(cfg.raid?.min_dps_pct_of_best_of_type ?? 65);
   for (const m of mons) {
     const aux = getAux(auxMap, m);
@@ -1595,10 +1565,6 @@ export function classifyMons(
     for (const e of [...m.pvp, ...m.cup_pvp]) {
       if (e.eligible && e.species_rank <= maxSpeciesRank) {
         coveredPvpSidCaps.add(`${e.sid}|${e.cap}`);
-      }
-      if (e.cap >= 10000) {
-        const prev = bestKeptMasterIvBySid.get(e.sid) ?? -1;
-        if (m.iv_pct > prev) bestKeptMasterIvBySid.set(e.sid, m.iv_pct);
       }
     }
   }
@@ -1768,7 +1734,18 @@ export function classifyMons(
       m.role = 'Common form/costume transfer';
       m.why_keep = 'Common form or costume duplicate with no extra value — transfer for candy.';
       aux.verdict_priority = 9;
-    } else if (!m.is_shiny && weakBackgroundUids.has(m.uid) && m.protect.length === 0) {
+    } else if (
+      !m.is_shiny &&
+      weakBackgroundUids.has(m.uid) &&
+      m.protect.length === 0 &&
+      // Same exclusions as the form/costume branch: never transfer an XXL or a high-IV trophy copy.
+      !(m.raw.size === 5 && cfg.protect_xxl !== false) &&
+      !(
+        !m.is_shadow &&
+        m.iv_pct >= Number(cfg.protect_iv_trophy_pct ?? 97.7) &&
+        Number(cfg.protect_iv_trophy_pct ?? 97.7) > 0
+      )
+    ) {
       // A background-only Pokémon whose card/species is not on the background allowlist is transfer stock.
       m.review_reasons = [];
       m.verdict = 'TRANSFER';
@@ -1800,6 +1777,7 @@ export function classifyMons(
       const isMythicalUntradable = Boolean(
         m.species?.tags?.includes('mythical') && m.dex !== 808 && m.dex !== 809,
       );
+      const isUnknownEvent = aux.unrecognised_background || aux.unrecognised_costume;
       const isTradable =
         !m.is_shadow &&
         !m.is_traded &&
@@ -1811,29 +1789,34 @@ export function classifyMons(
       const isLegOrUb = Boolean(
         m.species?.tags?.some((t) => t === 'legendary' || t === 'ultrabeast'),
       );
-      // Guaranteed Lucky trades use a cutoff BEFORE 1 Jan 2019, the same cutoff as accountFeatures.ts. A 2019 catch is
-      // an ordinary old Pokémon unless the account shows guaranteed Lucky trades are available, or it is chosen 2019
-      // trade stock from the allowlist.
-      const isPre2019 = m.year !== null && m.year <= 2018;
+      // Shared guaranteed Lucky rule (luckyTradeRules.ts): caught before 1 Jan 2019 (year <= 2018). A 2019 catch is
+      // ordinary unless it is chosen 2019 trade stock from the allowlist, or the account explicitly has guaranteed
+      // Lucky trades left. In that case only up to guaranteedLuckyRemaining 2019 catches are stock, never all of 2019.
+      const isPre2019 = isGuaranteedLuckyYear(m.year);
       const is2019 = m.year === 2019;
-      const is2019Guaranteed = is2019 && guaranteedLuckyRemaining !== null && guaranteedLuckyRemaining > 0;
-      const isLuckyYear = isPre2019 || is2019Guaranteed;
       const is2019TradeStock =
-        is2019 && !isLuckyYear && lucky2019Stock.has(`${String(m.species?.speciesId || '').toLowerCase()}|${m.a}/${m.d}/${m.s}`);
+        is2019 && lucky2019Stock.has(`${String(m.species?.speciesId || '').toLowerCase()}|${m.a}/${m.d}/${m.s}`);
       const isHighMetaMirror =
         (m.pvp.some((p) => p.species_rank <= 50) || (m.raid_rank !== null && m.raid_rank <= 15)) &&
         m.level >= 20;
 
       let tradeReason = '';
+      let is2019Guaranteed = false;
       if (isTradable) {
-        if (m.variant_trade) {
+        if (m.variant_trade && !(isUnknownEvent && !m.is_shiny)) {
           tradeReason = `Extra ${m.variant_trade.replace(/\+/g, '/')} variant ready for Trade.`;
-        } else if (isLuckyYear) {
-          tradeReason = isPre2019
-            ? `${m.year} untraded catch — Guaranteed/High-odds Lucky Trade candidate.`
-            : `${m.year} untraded catch — Lucky Trade stock (guaranteed trades available).`;
+        } else if (isPre2019) {
+          tradeReason = `${m.year} untraded catch — Guaranteed/High-odds Lucky Trade candidate.`;
         } else if (is2019TradeStock) {
           tradeReason = `${m.year} untraded catch — kept as trade stock.`;
+        } else if (
+          is2019 &&
+          guaranteedLuckyOpen &&
+          canUseGuaranteed2019Stock(guaranteedLuckyRemaining, guaranteedLucky2019Used)
+        ) {
+          is2019Guaranteed = true;
+          guaranteedLucky2019Used++;
+          tradeReason = `${m.year} untraded catch — Lucky Trade stock (guaranteed trades available, ${guaranteedLucky2019Used}/${guaranteedLuckyRemaining}).`;
         } else if (is2019) {
           // Ordinary 2019 catch: not guaranteed Lucky and not chosen trade stock. Keep normal routing (TRANSFER when no
           // other protection applies); do not fall into older Lucky / mirror trade rules.
@@ -1841,13 +1824,13 @@ export function classifyMons(
           tradeReason = 'Surplus Legendary / Ultra Beast for Lucky Friends or Special Trade.';
         } else if (m.is_gigantamax) {
           tradeReason = 'Surplus Gigantamax Special Trade candidate.';
-        } else if (m.is_dynamax) {
+        } else if (m.is_dynamax && !(isUnknownEvent && !m.is_shiny)) {
           const curDmax = mirrorTradeCountByDex.get(m.dex) || 0;
           if (curDmax < 2 && m.max_rank !== null && m.max_rank <= 25) {
             mirrorTradeCountByDex.set(m.dex, curDmax + 1);
             tradeReason = 'Surplus meta Dynamax mirror-trade candidate.';
           }
-        } else if (isHighMetaMirror) {
+        } else if (isHighMetaMirror && !(isUnknownEvent && !m.is_shiny)) {
           const curMirror = mirrorTradeCountByDex.get(m.dex) || 0;
           if (curMirror < MIRROR_TRADE_CAP_PER_DEX) {
             mirrorTradeCountByDex.set(m.dex, curMirror + 1);
@@ -1860,7 +1843,7 @@ export function classifyMons(
         m.verdict = 'TRADE';
         m.role = m.variant_trade
           ? `Trade (${m.variant_trade})`
-          : isLuckyYear
+          : isPre2019 || is2019Guaranteed
           ? `${m.year} Lucky Trade`
           : is2019TradeStock
           ? '2019 Trade Stock'
@@ -1884,6 +1867,16 @@ export function classifyMons(
             m.why_keep = 'Shiny protected from transfer — kept in Collection.';
             aux.verdict_priority = 6;
           }
+        } else if (aux.unrecognised_background || aux.unrecognised_costume) {
+          // Unknown background / costume with no other protection: KEEP with a REVIEW note, never TRANSFER.
+          const what = aux.unrecognised_background ? 'background' : 'costume';
+          const note = `Unrecognised ${what} — verify before transfer.`;
+          m.review_reasons = [note];
+          m.verdict = 'KEEP';
+          m.role = `Collection (unrecognised ${what})`;
+          m.why_keep = note;
+          if (!m.warnings.includes(note)) m.warnings.push(note);
+          aux.verdict_priority = 6;
         } else {
           m.verdict = 'TRANSFER';
           if (m.is_traded) {

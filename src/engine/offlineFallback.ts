@@ -428,3 +428,8 @@ export function buildOfflineFallbackData(): RemoteGameData {
     sourceLabel: 'Offline Built-in Pokédex Snapshot',
   };
 }
+
+/** True when the game data came from a fallback path (not live or cached game data). */
+export function isOfflineFallbackSource(sourceLabel?: string | null): boolean {
+  return /offline/i.test(String(sourceLabel || ''));
+}

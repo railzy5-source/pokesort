@@ -1,4 +1,4 @@
-import type { CupDef, PogoConfig, VerdictType } from './types';
+import type { CupDef, PogoConfig, RemoteGameData, VerdictType } from './types';
 import {
   CUP_DEFINITIONS,
   CUP_SEASON_WINDOW,
@@ -287,6 +287,7 @@ export const DEFAULT_CFG: PogoConfig = {
   protect_legendary_tags: true,
   protect_xxl: true,
   protect_iv_trophy_pct: 97.7,
+  allow_rare_candy_substitute: false,
 
   keep_copies: 2,
   power_level_floor: 25,
@@ -305,7 +306,6 @@ export const DEFAULT_CFG: PogoConfig = {
     relevant_species_top: { '1500': 150 },
     prefer_shadow_rankings: true,
     builds_per_species_league: { '1500': 1 },
-    master_min_iv_pct: 93.0,
     min_composite: 1220,
   },
 
@@ -561,6 +561,7 @@ export const USER_CONFIG_PRESET: Record<string, unknown> = {
   protect_legendary_tags: true,
   protect_xxl: true,
   protect_iv_trophy_pct: 97.7,
+  allow_rare_candy_substitute: false,
   keep_copies: 2,
   power_level_floor: 25,
   pvp: {
@@ -573,7 +574,6 @@ export const USER_CONFIG_PRESET: Record<string, unknown> = {
     relevant_species_top: { '1500': 150 },
     prefer_shadow_rankings: true,
     builds_per_species_league: { '1500': 1 },
-    master_min_iv_pct: 93,
     min_composite: 1220,
   },
   readiness: {
@@ -624,6 +624,20 @@ export function getActiveLeaguesAndCups(cfg: PogoConfig): {
     }
   }
   return { caps: activeCaps, cups };
+}
+
+export function filterCupsWithRankingData(
+  cups: Record<string, CupDef>,
+  data: Pick<RemoteGameData, 'ranks' | 'cupRanks'>,
+): Record<string, CupDef> {
+  const out: Record<string, CupDef> = {};
+  for (const [key, def] of Object.entries(cups)) {
+    const loaded = def.core_league_only
+      ? (data.ranks[1500]?.length ?? 0) > 0
+      : (data.cupRanks[key]?.length ?? 0) > 0;
+    if (loaded) out[key] = def;
+  }
+  return out;
 }
 
 export function normStr(s: string): string {

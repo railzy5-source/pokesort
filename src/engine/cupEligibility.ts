@@ -200,6 +200,24 @@ export function buildCupReport(mons: MonModel[], dex: Dex, cfg: PogoConfig): Cup
   for (const [key, def] of Object.entries(CUP_DEFINITIONS)) {
     const cupDef = BASE_CUPS[key] as CupDef | undefined;
     const status = getCupDataStatus(def);
+    const requestedActive =
+      activeCupKeys.has(key) || (key === 'open_gl' && Boolean(def.core_league_only));
+    // Ranking data is loaded only for cups that went through the Dex cup tables.
+    // Open Great League uses the Great League (1500) rankings.
+    const rankingLoaded =
+      key === 'open_gl'
+        ? (dex.pvpRows.get(1500)?.length ?? 0) > 0
+        : (dex.cupPos.get(key)?.size ?? 0) > 0;
+    const missingFields = status.missing_fields.slice();
+    const notes = status.notes.slice();
+    if (!rankingLoaded) {
+      missingFields.push('ranking_file');
+      notes.push(
+        requestedActive
+          ? 'No PvPoke ranking file loaded for this cup (404 or empty). It was enabled, but it is not active and has no candidate list.'
+          : 'No PvPoke ranking file loaded for this cup. Eligibility is not listed without ranking data.',
+      );
+    }
     const banned = resolveCupBannedSpecies(
       { banned_species: def.banned_species || [], ban_top_open_gl: def.ban_top_open_gl },
       openGlTopSids,
@@ -209,22 +227,24 @@ export function buildCupReport(mons: MonModel[], dex: Dex, cfg: PogoConfig): Cup
       name: def.name,
       cp_cap: Number(def.cp_cap ?? 1500),
       active_this_season: Boolean(def.active_this_season),
-      active: activeCupKeys.has(key) || (key === 'open_gl' && Boolean(def.core_league_only)),
+      active: requestedActive && rankingLoaded,
       mega_allowed: Boolean(def.mega_allowed),
       theme_rule: def.theme_rule,
       allowed_types: (def.allowed_types || []).slice(),
       banned_types: (def.banned_types || []).slice(),
       banned_species: (def.banned_species || []).slice(),
       resolved_banned_species: Array.from(banned).sort(),
-      evaluable: status.evaluable,
-      missing_fields: status.missing_fields,
-      notes: status.notes,
+      evaluable: status.evaluable && rankingLoaded,
+      missing_fields: missingFields,
+      notes,
+      ranking_loaded: rankingLoaded,
+      ranking_status: rankingLoaded ? 'loaded' : 'no_ranking_data',
       evaluated_count: 0,
       candidate_count: 0,
       candidates: [],
     };
 
-    if (!status.evaluable || !cupDef) {
+    if (!baseEntry.evaluable || !cupDef) {
       out.push(baseEntry);
       continue;
     }

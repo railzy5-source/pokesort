@@ -112,6 +112,7 @@ export const ITEM_KEYS: Record<string, { label: string; codes: number[]; names: 
 // ---------------------------------------------------------------------------------------------------------------------
 
 const NO_SPECIES_DATA = 'This export does not contain that balance';
+const NO_SPECIES_CANDY_IN_PGS = 'not in PGSStats export.';
 
 const norm = (v: unknown) => String(v ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
 
@@ -120,7 +121,11 @@ const norm = (v: unknown) => String(v ?? '').toLowerCase().replace(/[^a-z0-9]/g,
  * (an array of { family / pokemonId / dex / id, candy / quantity / amount / count }, or a { family: number } map). When
  * nothing is found the balance is UNKNOWN, never zero.
  */
-function detectFamilyBalances(rawData: Record<string, unknown>, keyPattern: RegExp): FamilyBalances {
+function detectFamilyBalances(
+  rawData: Record<string, unknown>,
+  keyPattern: RegExp,
+  unknownReason: string = NO_SPECIES_DATA,
+): FamilyBalances {
   const acc = resolveAccount(rawData);
   for (const holder of [rawData, acc as Record<string, unknown>]) {
     for (const [k, v] of Object.entries(holder)) {
@@ -147,7 +152,7 @@ function detectFamilyBalances(rawData: Record<string, unknown>, keyPattern: RegE
       if (Object.keys(byFamily).length > 0) return { state: 'known', byFamily };
     }
   }
-  return { state: 'unknown', reason: NO_SPECIES_DATA };
+  return { state: 'unknown', reason: unknownReason };
 }
 
 export function buildLedger(rawData: Record<string, unknown>): Ledger {
@@ -201,8 +206,8 @@ export function buildLedger(rawData: Record<string, unknown>): Ledger {
     elite_fast_tm: itemAmount(c.elite_fast_tm.codes, c.elite_fast_tm.names),
     elite_charged_tm: itemAmount(c.elite_charged_tm.codes, c.elite_charged_tm.names),
     max_particles: itemAmount(c.max_particles.codes, c.max_particles.names),
-    species_candy: detectFamilyBalances(rawData, /^(candy|candies|candybalances|pokemoncandy|familycandy)$/i),
-    species_xl_candy: detectFamilyBalances(rawData, /^(candyxl|xlcandy|xlcandies|candiesxl|xlcandybalances)$/i),
+    species_candy: detectFamilyBalances(rawData, /^(candy|candies|candybalances|pokemoncandy|familycandy)$/i, NO_SPECIES_CANDY_IN_PGS),
+    species_xl_candy: detectFamilyBalances(rawData, /^(candyxl|xlcandy|xlcandies|candiesxl|xlcandybalances)$/i, NO_SPECIES_CANDY_IN_PGS),
     mega_energy: detectFamilyBalances(rawData, /^(megaenergy|megaenergies|megaenergybalances)$/i),
     items,
   };
@@ -372,8 +377,50 @@ function checkCost(cost: CostBundle, bal: Remaining, familyKeys: string[], opts:
     rareKey: 'rare_candy' | 'rare_candy_xl',
   ) => {
     if (need <= 0) return;
+    const rareLabel = COUNT_LABEL[rareKey];
     if (!balances) {
-      // The export does not contain species candy, so it is not included in ledger checks
+      // PGSStats does not export per-species candy balances. Never treat that as zero or as "enough".
+      // The build needs species candy, so it can only be CHECK (unknown), unless the player opted in to
+      // covering the whole need with known Rare Candy / Rare Candy XL.
+      if (opts.allowRareCandy) {
+        const rare = bal.counts[rareKey];
+        if (rare !== null && rare >= need) {
+          push({
+            key,
+            label,
+            need,
+            have: null,
+            status: 'ok',
+            note: `${need} covered by ${rareLabel} (species balance unknown)`,
+          });
+          deductions.push((r) => {
+            r.counts[rareKey] = Math.max(0, (r.counts[rareKey] ?? 0) - need);
+          });
+          return;
+        }
+        if (rare !== null && rare > 0) {
+          push({
+            key,
+            label,
+            need,
+            have: null,
+            status: 'unknown',
+            note: `${label} balance ${NO_SPECIES_CANDY_IN_PGS} ${rare} of ${need} could come from ${rareLabel}`, 
+          });
+          deductions.push((r) => {
+            r.counts[rareKey] = Math.max(0, (r.counts[rareKey] ?? 0) - rare);
+          });
+          return;
+        }
+      }
+      push({
+        key,
+        label,
+        need,
+        have: null,
+        status: 'unknown',
+        note: `${label} balance unknown (${NO_SPECIES_CANDY_IN_PGS})`,
+      });
       return;
     }
     const k = famKey(balances, familyKeys);
@@ -390,7 +437,7 @@ function checkCost(cost: CostBundle, bal: Remaining, familyKeys: string[], opts:
       need,
       have,
       status: ok ? 'ok' : 'short',
-      note: covered > 0 ? `${covered} covered by ${COUNT_LABEL[rareKey]}` : undefined,
+      note: covered > 0 ? `${covered} covered by ${rareLabel}` : undefined,
     });
     deductions.push((r) => {
       const bals = key === 'species_candy' ? r.speciesCandy : r.speciesXl;
@@ -501,14 +548,19 @@ export interface LedgerSummaryRow {
   /** 'not_listed' means the item list exists but does not include this item, so none are held. */
   basis?: 'listed' | 'not_listed';
   reason?: string;
+  /** Total amount needed by the planned builds (set for species candy rows). */
+  required?: number;
 }
 
-export function summarizeLedger(l: Ledger): LedgerSummaryRow[] {
+export function summarizeLedger(
+  l: Ledger,
+  required?: { species_candy?: number; species_xl_candy?: number },
+): LedgerSummaryRow[] {
   const row = (key: string, label: string, a: Amount): LedgerSummaryRow =>
     a.state === 'known'
       ? { key, label, state: 'known', value: a.value, basis: a.basis }
       : { key, label, state: 'unknown', reason: a.reason };
-  return [
+  const rows: LedgerSummaryRow[] = [
     row('stardust', 'Stardust', l.stardust),
     row('rare_candy', 'Rare Candy', l.rare_candy),
     row('rare_candy_xl', 'Rare Candy XL', l.rare_candy_xl),
@@ -518,4 +570,12 @@ export function summarizeLedger(l: Ledger): LedgerSummaryRow[] {
     row('elite_charged_tm', 'Elite Charged TM', l.elite_charged_tm),
     row('max_particles', 'Max Particles', l.max_particles),
   ];
+  // Species candy is not exported by PGSStats: show the required cost and the unknown balance reason.
+  const candyRow = (key: 'species_candy' | 'species_xl_candy', label: string, bal: FamilyBalances, need: number): LedgerSummaryRow =>
+    bal.state === 'known'
+      ? { key, label, state: 'known', basis: 'listed', required: need }
+      : { key, label, state: 'unknown', reason: bal.reason, required: need };
+  rows.push(candyRow('species_candy', 'Species Candy', l.species_candy, required?.species_candy ?? 0));
+  rows.push(candyRow('species_xl_candy', 'Species XL Candy', l.species_xl_candy, required?.species_xl_candy ?? 0));
+  return rows;
 }

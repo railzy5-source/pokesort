@@ -6,6 +6,7 @@ import {
   TRADE_COST_SPECIAL_REGISTERED,
 } from './costTables';
 import { Dex } from './pveModel';
+import { isGuaranteedLuckyYear } from './luckyTradeRules';
 import type {
   BagResources,
   BottleCapRecommendation,
@@ -239,7 +240,6 @@ function gmaxIsHighEnd(m: MonModel, dex: Dex, topRank: number): boolean {
 }
 
 const DAY_MS = 86_400_000;
-const GUARANTEED_LUCKY_CUTOFF_MS = Date.UTC(2019, 0, 1);
 
 function caughtMs(m: MonModel): number | null {
   const raw = Number((m.raw as Record<string, unknown>).creationTimeMs || 0);
@@ -314,7 +314,8 @@ export function buildTradeMatcher(
     const ageYears = Math.max(0, Math.floor((exportRefMs - ms) / (365.25 * DAY_MS)));
     // Observed community odds (Pokémon GO Hub): <1 year 5%, 1-2 years 10%, 2+ years 25%.
     const base = ageYears >= 2 ? 25 : ageYears >= 1 ? 10 : 5;
-    const pre2019 = ms < GUARANTEED_LUCKY_CUTOFF_MS;
+    const caughtYear = m.year ?? new Date(ms).getUTCFullYear();
+    const pre2019 = isGuaranteedLuckyYear(caughtYear);
     let mode: LuckyCandidate['mode'] = 'chance';
     let chance = base;
     let basis = `Caught ${ageYears}+ year${ageYears === 1 ? '' : 's'} ago: about ${base}% (community-observed odds)`;
@@ -337,7 +338,7 @@ export function buildTradeMatcher(
       cp: m.cp,
       iv: ivStr(m),
       iv_pct: m.iv_pct,
-      year: m.year ?? new Date(ms).getUTCFullYear(),
+      year: caughtYear,
       verdict: m.verdict,
       search: ingameSearch(m, m.species?.speciesName || String(m.dex)),
       caught: new Date(ms).toISOString().slice(0, 10),

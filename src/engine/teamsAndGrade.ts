@@ -1,4 +1,5 @@
 import { buildRowCosts } from './costTables';
+import { isOfflineFallbackSource } from './offlineFallback';
 import { CPM } from './cpmTable';
 import { maxWeightAssignment } from './assignment';
 import { costBundleFor, familyKeysFor } from './investmentCost';
@@ -115,6 +116,7 @@ import type {
   MonModel,
   PogoConfig,
   PriorityEntry,
+  RaidEntryStatus,
   RaidTeamEntry,
   RaidTeamTypeBlock,
   RawPokemon,
@@ -512,6 +514,9 @@ function findMegaCandidateForType(mons: MonModel[], dex: Dex, atype: string): Me
  *
  *  - ONLY a Pokémon that has really Mega Evolved into that exact form, that you are keeping, may occupy a Mega slot.
  *    A candidate that still needs evolving or its first Mega Evolution never takes a slot (see `pickMegaInvestments`).
+ *  - With `requireReady` (View A / View C base), the Mega must also be READY now: current moves usable at the current
+ *    level (assessRaidMon status 'ready'). A Mega that needs a TM, is blocked or needs a power-up never takes a slot;
+ *    it is listed as a suggestion instead. View B (theoretical L40) calls this without `requireReady`.
  *  - Each type gets at most one Mega and each Pokémon serves at most one type.
  *  - The best OVERALL combination is found with an optimal assignment, not a greedy "best option first" pass.
  *    Greedy could give a Pokémon to the type where it looked best on its own and leave another type empty, even when a
@@ -523,6 +528,7 @@ function assignMegaSlots(
   types: string[],
   takenUids: ReadonlySet<string> = new Set(),
   cfg?: PogoConfig,
+  opts: { requireReady?: boolean } = {},
 ): Map<string, MegaTeamCandidate> {
   const tmBag = tmBagFrom(null);
   const gate = { minIvPct: cfg?.mega?.min_iv_pct, minAtkIv: cfg?.mega?.min_atk_iv };
@@ -533,9 +539,15 @@ function assignMegaSlots(
   const monsList: string[] = [];
   const edges: (Edge | null)[][] = [];
   for (const atype of types) {
-    const list = findMegaCandidatesForType(mons, dex, atype, gate).filter(
-      (c) => c.slotEligible && !takenUids.has(c.mon.uid),
-    );
+    const list = findMegaCandidatesForType(mons, dex, atype, gate).filter((c) => {
+      if (!c.slotEligible || takenUids.has(c.mon.uid)) return false;
+      if (!opts.requireReady) return true;
+      // View A strict: the Mega itself must be ready right now with current moves at current level.
+      const megaSp = dex.byId.get(c.megaSid) || c.mon.species;
+      if (!megaSp || !cfg) return false;
+      const a = assessRaidMon({ mon: c.mon, species: megaSp, dex, cfg, teamType: atype, tmBag, isMega: true });
+      return Boolean(a && a.status === 'ready');
+    });
     const best = Math.max(...list.map((c) => c.dps), 1e-9);
     const row = new Map<string, Edge>();
     for (const cand of list) {
@@ -669,10 +681,47 @@ export function buildRaidTeams(
     sid.replace(/_shadow$|_purified$/i, '').replace(/_mega(_[xy])?$|_primal$/i, '');
 
   // One team per Mega Pokémon (see assignMegaSlots), decided once for all types.
-  const megaByType = assignMegaSlots(mons, dex, RAID_USEFUL_TYPES, takenUids, cfg);
-  const allMegaUids = new Set(Array.from(megaByType.values()).map((c) => c.mon.uid));
+  // View A/C base: only a READY Mega (current moves, current level) may occupy the Mega slot.
+  const megaByType = assignMegaSlots(mons, dex, RAID_USEFUL_TYPES, takenUids, cfg, { requireReady: true });
+  // View B (theoretical L40) still allows every unlocked Mega, ready or not.
+  const megaAllByType = assignMegaSlots(mons, dex, RAID_USEFUL_TYPES, takenUids, cfg);
+  const allMegaUids = new Set(
+    [...Array.from(megaByType.values()), ...Array.from(megaAllByType.values())].map((c) => c.mon.uid),
+  );
+  // Unlocked Megas that are NOT ready now (needs TM / blocked / needs power-up): suggestions, never a View A slot.
+  // They can enter View C only when an affordable fix (TM / power-up from the bag) makes them READY.
+  const unreadyMegaByType = new Map<string, MegaTeamCandidate>();
+  {
+    const megaGate = { minIvPct: cfg.mega?.min_iv_pct, minAtkIv: cfg.mega?.min_atk_iv };
+    const usedReadyUids = new Set(Array.from(megaByType.values()).map((c) => c.mon.uid));
+    for (const atype of RAID_USEFUL_TYPES) {
+      if (megaByType.has(atype)) continue;
+      const withAssess = findMegaCandidatesForType(mons, dex, atype, megaGate)
+        .filter((c) => c.slotEligible && !takenUids.has(c.mon.uid) && !usedReadyUids.has(c.mon.uid))
+        .map((c) => {
+          const megaSp = dex.byId.get(c.megaSid) || c.mon.species;
+          const a = megaSp
+            ? assessRaidMon({ mon: c.mon, species: megaSp, dex, cfg, teamType: atype, tmBag, isMega: true })
+            : null;
+          return { c, status: a?.status ?? 'blocked' };
+        })
+        .filter((x) => x.status !== 'ready');
+      if (withAssess.length === 0) continue;
+      const order = (s: string) => (s === 'needs_tm' ? 0 : s === 'needs_powerup' ? 1 : 2);
+      withAssess.sort(
+        (x, y) =>
+          order(x.status) - order(y.status) ||
+          y.c.mon.mega_level - x.c.mon.mega_level ||
+          y.c.dps - x.c.dps ||
+          y.c.mon.iv_pct - x.c.mon.iv_pct,
+      );
+      unreadyMegaByType.set(atype, withAssess[0].c);
+    }
+  }
   // Types with no unlocked Mega: the closest candidate and what it still needs (investment only, never a slot).
   const megaInvestByType = pickMegaInvestments(mons, dex, RAID_USEFUL_TYPES, megaByType, takenUids, cfg);
+  // A type with an unlocked-but-unready Mega is not "no unlocked Mega": that Mega is listed as a suggestion instead.
+  for (const atype of unreadyMegaByType.keys()) megaInvestByType.delete(atype);
   // A Pokémon that holds a Max Battle slot may also compete for a raid team, but ONLY when its current Fast Attack
   // matches that raid team's type. Off-type Max holders stay Max-only.
   const maxHolderUids = new Set(
@@ -950,8 +999,8 @@ export function buildRaidTeams(
           elite_fast_tm: { state: 'known', value: bag.elite_fast_tms, basis: 'listed' },
           elite_charged_tm: { state: 'known', value: bag.elite_charged_tms, basis: 'listed' },
           max_particles: { state: 'known', value: bag.mp, basis: 'listed' },
-          species_candy: { state: 'unknown', reason: 'not in export' },
-          species_xl_candy: { state: 'unknown', reason: 'not in export' },
+          species_candy: { state: 'unknown', reason: 'not in PGSStats export.' },
+          species_xl_candy: { state: 'unknown', reason: 'not in PGSStats export.' },
           mega_energy: { state: 'unknown', reason: 'not in export' },
           items: {},
         }
@@ -990,8 +1039,8 @@ export function buildRaidTeams(
       const cost: CostBundle = {
         ...emptyCost(),
         stardust: rowCost.dust,
-        species_candy: 0,
-        species_xl_candy: 0,
+        species_candy: rowCost.candy,
+        species_xl_candy: rowCost.xl,
         mega_energy: inv.status === 'NEEDS_EVOLVE' || inv.status === 'NEEDS_FIRST_MEGA' ? 200 : null,
       };
       const steps: string[] = [];
@@ -1014,6 +1063,52 @@ export function buildRaidTeams(
           cost,
           familyKeys: familyKeysFor(m, dex),
           valuePerCost: vpc,
+        });
+      }
+    }
+
+    // Unlocked but unready Mega: a View C candidate only if its affordable TM / power-up fixes are READY.
+    const unreadyMega = !ctx.megaCand ? unreadyMegaByType.get(ctx.atype) : undefined;
+    if (unreadyMega) {
+      const m = unreadyMega.mon;
+      const megaSp = dex.byId.get(unreadyMega.megaSid) || m.species;
+      const a = megaSp
+        ? assessRaidMon({ mon: m, species: megaSp, dex, cfg, teamType: ctx.atype, tmBag, isMega: true })
+        : null;
+      if (a && a.status !== 'ready') {
+        const needsPowerUp = a.status === 'needs_powerup';
+        const targetLv = needsPowerUp ? Math.max(m.level, a.powerUpTargetLevel || pveTargetLv) : m.level;
+        const rowCost = buildRowCosts(
+          { ...m, evolve_to_sid: null, power_up_to: targetLv > m.level ? targetLv : null },
+          dex.byId,
+        );
+        const cost: CostBundle = {
+          ...emptyCost(),
+          stardust: rowCost.dust,
+          species_candy: rowCost.candy,
+          species_xl_candy: rowCost.xl,
+          fast_tm: a.status === 'needs_tm' && a.needsFastTm ? 1 : 0,
+          charged_tm: a.status === 'needs_tm' && a.needsChargedTm ? 1 : 0,
+          elite_fast_tm: a.needsEliteFastTm ? 1 : 0,
+          elite_charged_tm: a.needsEliteChargedTm ? 1 : 0,
+          hard_blockers: a.blocker === 'frustration' ? ['Knows Frustration'] : [],
+        };
+        const steps: string[] = [];
+        if (targetLv > m.level + 0.1) steps.push(`Power up L${Math.round(m.level * 10) / 10} → L${targetLv}`);
+        if (a.tmActions.length > 0) steps.push(...a.tmActions);
+        const upgradedDps = needsPowerUp ? a.dpsTarget ?? a.dps : a.dps;
+        proposalsByUid.set(m.uid, {
+          id: m.uid,
+          atype: ctx.atype,
+          isMega: true,
+          megaCand: unreadyMega,
+          upgradedDps,
+          upgradedScore: upgradedDps,
+          upgradedLevel: targetLv,
+          appliedSteps: steps,
+          cost,
+          familyKeys: familyKeysFor(m, dex),
+          valuePerCost: upgradedDps / scarcityWeightedCost(cost, effectiveLedger ?? undefined),
         });
       }
     }
@@ -1052,8 +1147,8 @@ export function buildRaidTeams(
       const cost: CostBundle = {
         ...emptyCost(),
         stardust: rowCost.dust,
-        species_candy: 0,
-        species_xl_candy: 0,
+        species_candy: rowCost.candy,
+        species_xl_candy: rowCost.xl,
         fast_tm: needFastTm,
         charged_tm: needChTm,
         elite_fast_tm: needEFast,
@@ -1110,16 +1205,27 @@ export function buildRaidTeams(
 
   const sortedProposals = Array.from(proposalsByUid.values()).sort((a, b) => b.valuePerCost - a.valuePerCost);
   const allocResultById = new Map<string, AllocationResult>();
+  const allowRareCandy = Boolean(cfg.allow_rare_candy_substitute);
   if (effectiveLedger && sortedProposals.length > 0) {
     const allocs = allocateQueue(
       sortedProposals.map((p) => ({ id: p.id, cost: p.cost, familyKeys: p.familyKeys })),
       effectiveLedger,
+      { allowRareCandy },
     );
     sortedProposals.forEach((p, idx) => allocResultById.set(p.id, allocs[idx]));
   }
 
   // View C placement: current usable entries + affordable upgrades. Future Mega/Primal proposals NEVER take a slot.
+  // An unlocked but unready Mega joins View C only when its affordable fix was allocated as READY.
   const viewBMegaByType = new Map(megaByType);
+  for (const [atype, cand] of unreadyMegaByType) {
+    if (viewBMegaByType.has(atype)) continue;
+    const prop = proposalsByUid.get(cand.mon.uid);
+    const alloc = allocResultById.get(cand.mon.uid);
+    if (prop?.isMega && prop.atype === atype && alloc?.status === 'READY') {
+      viewBMegaByType.set(atype, cand);
+    }
+  }
   const viewBMegaUids = new Set(Array.from(viewBMegaByType.values()).map((c) => c.mon.uid));
   const viewBTaken = new Set<string>(viewBMegaUids);
   const viewBEntriesByType = new Map<string, AttackerCand[]>(ctxs.map((c) => [c.atype, []]));
@@ -1319,7 +1425,8 @@ export function buildRaidTeams(
   // ======================================================================
   // View B: theoretical LEVEL 40 ceiling using CURRENT moves only (no TM, no evolution, ignores power-up cost)
   // ======================================================================
-  const viewBL40MegaByType = new Map(megaByType);
+  // View B allows every unlocked Mega (ready or not): it ignores current power-up / TM readiness by design.
+  const viewBL40MegaByType = new Map(megaAllByType);
   const viewBL40MegaUids = new Set(Array.from(viewBL40MegaByType.values()).map((c) => c.mon.uid));
   const viewBL40Taken = new Set<string>(viewBL40MegaUids);
   const viewBL40ByType = new Map<string, AttackerCand[]>(ctxs.map((c) => [c.atype, []]));
@@ -1407,15 +1514,18 @@ export function buildRaidTeams(
   // ======================================================================
   return ctxs.map((ctx) => {
     const { atype, megaCand } = ctx;
-    const mega = megaCand
+    // `mega` stays the owned unlocked Mega metadata for this type (also used by advisors); it is NOT a slot.
+    // Slot placement comes from megaCand (ready-only) / View B / View C entries.
+    const megaMetaCand = megaAllByType.get(atype) ?? null;
+    const mega = megaMetaCand
       ? {
-          id: megaCand.mon.uid,
-          name: megaCand.name,
-          cp: megaCand.cp,
-          iv: megaCand.iv,
-          dps: Math.round(megaCand.dps * 100) / 100,
-          active: megaCand.active,
-          from: megaCand.from,
+          id: megaMetaCand.mon.uid,
+          name: megaMetaCand.name,
+          cp: megaMetaCand.cp,
+          iv: megaMetaCand.iv,
+          dps: Math.round(megaMetaCand.dps * 100) / 100,
+          active: megaMetaCand.active,
+          from: megaMetaCand.from,
         }
       : null;
 
@@ -1514,24 +1624,115 @@ export function buildRaidTeams(
     const fixable = fixList.filter((c) => c.a.status === 'needs_tm').sort(byCombat).slice(0, 12);
     const stuck = fixList.filter((c) => c.a.status === 'blocked').sort(byCombat).slice(0, 4);
     const fixQueue = [...fixable, ...stuck].map((c) => raidEntryFrom(c, 'backup', 0, dex, { view: 'A' }));
+    // An unlocked but unready Mega is a suggestion, not a View A member.
+    const unreadyMega = unreadyMegaByType.get(atype);
+    if (unreadyMega) {
+      const sp = dex.byId.get(unreadyMega.megaSid) || unreadyMega.mon.species;
+      const a = sp
+        ? assessRaidMon({ mon: unreadyMega.mon, species: sp, dex, cfg, teamType: atype, tmBag, isMega: true })
+        : null;
+      if (a && a.status !== 'ready') {
+        const c: AttackerCand = {
+          mon: unreadyMega.mon,
+          sid: unreadyMega.megaSid,
+          a,
+          score: a.dps,
+          powerUpScore: a.dpsTarget,
+          viewAScore: a.dpsNow,
+          pctA: 0,
+          selfA: null,
+          tie: a.dps,
+          source: 'internal',
+          pct: 0,
+          primary: false,
+          speciesPbPoints: 0,
+        };
+        const sug = raidEntryFrom(c, 'backup', 0, dex, { view: 'A' });
+        sug.is_mega = true;
+        sug.name = unreadyMega.name;
+        sug.from = unreadyMega.from;
+        sug.evolve_to = '';
+        fixQueue.push(sug);
+      }
+    }
 
-    // View B output for this type
+    // View C (after affordable investments) Mega for this type
     const viewBMegaCand = viewBMegaByType.get(atype) ?? null;
+    const viewBMegaIsAlreadyReady =
+      Boolean(viewBMegaCand) && megaByType.get(atype)?.mon.uid === viewBMegaCand!.mon.uid;
+    const viewBMegaAssessment = viewBMegaCand
+      ? (() => {
+          const sp = dex.byId.get(viewBMegaCand.megaSid) || viewBMegaCand.mon.species;
+          return sp
+            ? assessRaidMon({ mon: viewBMegaCand.mon, species: sp, dex, cfg, teamType: atype, tmBag, isMega: true })
+            : null;
+        })()
+      : null;
+    // Real status decides the label: ALREADY_READY only when the Mega is ready right now (needs_tm / blocked never are).
+    const viewBMegaInvStatus: 'ALREADY_READY' | 'READY' =
+      viewBMegaIsAlreadyReady && viewBMegaAssessment?.status === 'ready' ? 'ALREADY_READY' : 'READY';
+    const viewBMegaProp = viewBMegaCand ? proposalsByUid.get(viewBMegaCand.mon.uid) : undefined;
     const viewBMega = viewBMegaCand
       ? {
           id: viewBMegaCand.mon.uid,
           name: viewBMegaCand.name,
           cp: viewBMegaCand.cp,
           iv: viewBMegaCand.iv,
-          dps: Math.round(viewBMegaCand.dps * 100) / 100,
+          dps: Math.round(
+            (viewBMegaIsAlreadyReady ? viewBMegaCand.dps : viewBMegaProp?.upgradedDps ?? viewBMegaCand.dps) * 100,
+          ) / 100,
           active: viewBMegaCand.active,
           from: viewBMegaCand.from,
         }
       : null;
     const viewBEntries: RaidTeamEntry[] = [];
-    if (viewBMega) {
-      viewBEntries.push({
-        ...(entries.find((e) => e.id === viewBMega.id) || {
+    if (viewBMega && viewBMegaCand) {
+      const baseEntry = viewBMegaIsAlreadyReady
+        ? entries.find((e) => e.is_mega && e.id === viewBMega.id)
+        : undefined;
+      if (baseEntry) {
+        viewBEntries.push({
+          ...baseEntry,
+          slot: 'team',
+          slot_num: 1,
+          is_mega: true,
+          view: 'C',
+          view_label: viewBMegaInvStatus === 'ALREADY_READY' ? 'Ready' : 'Upgraded',
+          investment_status: viewBMegaInvStatus,
+          investment_applied: viewBMegaInvStatus === 'READY' ? viewBMegaProp?.appliedSteps : undefined,
+        });
+      } else if (viewBMegaAssessment) {
+        // Upgraded unready Mega: its affordable fix was allocated as READY.
+        const a = viewBMegaAssessment;
+        const upgradedDps = viewBMegaProp?.upgradedDps ?? a.dps;
+        const c: Pick<AttackerCand, 'mon' | 'sid' | 'a' | 'score' | 'source'> = {
+          mon: viewBMegaCand.mon,
+          sid: viewBMegaCand.megaSid,
+          a: {
+            ...a,
+            status: 'ready',
+            statusLabel: 'Ready (after bag fix)',
+            dps: upgradedDps,
+            tmActions: [],
+          },
+          score: viewBMegaProp?.upgradedScore ?? upgradedDps,
+          source: 'internal',
+        };
+        const entry = raidEntryFrom(c, 'team', 1, dex, { view: 'C' });
+        entry.is_mega = true;
+        entry.name = viewBMega.name;
+        entry.from = viewBMegaCand.from;
+        entry.dps = Math.round(upgradedDps * 100) / 100;
+        entry.level = Math.round((viewBMegaProp?.upgradedLevel ?? viewBMegaCand.mon.level) * 10) / 10;
+        entry.status = 'ready';
+        entry.status_label = 'Ready (after bag fix)';
+        entry.view_label = 'Upgraded';
+        entry.investment_status = 'READY';
+        entry.investment_applied = viewBMegaProp?.appliedSteps;
+        entry.evolve_to = '';
+        viewBEntries.push(entry);
+      } else {
+        viewBEntries.push({
           id: viewBMega.id,
           slot: 'team',
           slot_num: 1,
@@ -1540,26 +1741,20 @@ export function buildRaidTeams(
           cp: viewBMega.cp,
           iv: viewBMega.iv,
           dps: viewBMega.dps,
-          level: Math.round((viewBMegaCand?.mon.level ?? 20) * 10) / 10,
+          level: Math.round(viewBMegaCand.mon.level * 10) / 10,
           shadow: false,
           moveset: '—',
           moveset_suggested: '—',
           moveset_note: '',
-          verdict: viewBMegaCand?.mon.verdict ?? 'BUILD_MEGA',
+          verdict: viewBMegaCand.mon.verdict,
           from: viewBMega.from,
           evolve_to: '',
-        }),
-        slot: 'team',
-        slot_num: 1,
-        is_mega: true,
-        view: 'C',
-        view_label: 'Ready',
-        investment_status: viewBMegaCand && megaByType.get(atype)?.mon.uid === viewBMega.id ? 'ALREADY_READY' : 'READY',
-        investment_applied:
-          viewBMegaCand && megaByType.get(atype)?.mon.uid !== viewBMega.id
-            ? proposalsByUid.get(viewBMega.id)?.appliedSteps
-            : undefined,
-      });
+          view: 'C',
+          view_label: viewBMegaInvStatus === 'ALREADY_READY' ? 'Ready' : 'Upgraded',
+          investment_status: viewBMegaInvStatus,
+          investment_applied: viewBMegaProp?.appliedSteps,
+        });
+      }
     }
     const vbPlaced = viewBEntriesByType.get(atype)!;
     let upgradesApplied = 0;
@@ -1620,23 +1815,68 @@ export function buildRaidTeams(
 
     // View B: theoretical LEVEL 40 ceiling using CURRENT moves only (no TM, no evolution, ignores power-up cost).
     const viewBMegaCandL40 = viewBL40MegaByType.get(atype) ?? null;
+    const viewBMegaL40 = viewBMegaCandL40
+      ? {
+          id: viewBMegaCandL40.mon.uid,
+          name: viewBMegaCandL40.name,
+          cp: viewBMegaCandL40.cp,
+          iv: viewBMegaCandL40.iv,
+          dps: Math.round(viewBMegaCandL40.dps * 100) / 100,
+          active: viewBMegaCandL40.active,
+          from: viewBMegaCandL40.from,
+        }
+      : null;
     const viewBL40Entries: RaidTeamEntry[] = [];
     if (viewBMegaCandL40) {
-      const base = entries.find((e) => e.is_mega);
-      if (base) {
-        viewBL40Entries.push({
-          ...base,
-          view: 'B',
-          view_label: 'Mega (L40 theoretical)',
-          level: 40,
-          slot: 'team',
-          slot_num: 1,
-          is_mega: true,
-          weak_moveset: false,
-          status: 'ready',
-          status_label: 'Ready at L40',
-        });
-      }
+      const megaSp = dex.byId.get(viewBMegaCandL40.megaSid) || viewBMegaCandL40.mon.species;
+      const a = megaSp
+        ? assessRaidMon({ mon: viewBMegaCandL40.mon, species: megaSp, dex, cfg, teamType: atype, tmBag, isMega: true })
+        : null;
+      const weakMega = !a || a.status !== 'ready';
+      const megaStatus: RaidEntryStatus = weakMega ? (a?.status === 'blocked' ? 'blocked' : 'needs_tm') : 'ready';
+      const base = entries.find((e) => e.is_mega && e.id === viewBMegaCandL40.mon.uid);
+      const viewL40MegaEntry: RaidTeamEntry = base
+        ? {
+            ...base,
+            view: 'B',
+            view_label: 'Mega (L40 theoretical)',
+            level: 40,
+            slot: 'team',
+            slot_num: 1,
+            is_mega: true,
+            weak_moveset: weakMega,
+            status: megaStatus,
+            status_label: weakMega ? 'Needs TM / weak moveset' : 'Ready at L40',
+          }
+        : {
+            id: viewBMegaCandL40.mon.uid,
+            slot: 'team',
+            slot_num: 1,
+            is_mega: true,
+            name: viewBMegaCandL40.name,
+            cp: viewBMegaCandL40.cp,
+            iv: viewBMegaCandL40.iv,
+            dps: Math.round((a?.currentL40Dps || viewBMegaCandL40.dps) * 100) / 100,
+            level: 40,
+            shadow: false,
+            moveset:
+              currentMoves(dex.pve, viewBMegaCandL40.mon).map((mv) => mv.name).join(' / ') ||
+              a?.currentMoveset ||
+              '—',
+            moveset_suggested: a?.moveset || '—',
+            moveset_note: a ? a.tmActions.join(' · ') || a.upgradeHint : '',
+            verdict: viewBMegaCandL40.mon.verdict,
+            from: viewBMegaCandL40.from,
+            evolve_to: '',
+            view: 'B',
+            view_label: 'Mega (L40 theoretical)',
+            weak_moveset: weakMega,
+            status: megaStatus,
+            status_label: weakMega ? 'Needs TM / weak moveset' : 'Ready at L40',
+            tm_actions: a?.tmActions,
+            upgrade_hint: a?.upgradeHint || undefined,
+          };
+      viewBL40Entries.push(viewL40MegaEntry);
     }
     const viewBEntryFrom = (c: AttackerCand, slotNum: number): RaidTeamEntry => {
       const m = c.mon;
@@ -1693,6 +1933,27 @@ export function buildRaidTeams(
         needs: mega_candidate.needs,
       });
     }
+    // An unlocked but unready Mega is listed here with its real readiness status (not a slot in View A).
+    if (unreadyMega) {
+      const sp = dex.byId.get(unreadyMega.megaSid) || unreadyMega.mon.species;
+      const a = sp
+        ? assessRaidMon({ mon: unreadyMega.mon, species: sp, dex, cfg, teamType: atype, tmBag, isMega: true })
+        : null;
+      const uid = unreadyMega.mon.uid;
+      if (a && a.status !== 'ready' && !megaLocked.has(uid)) {
+        megaLocked.set(uid, {
+          id: uid,
+          name: unreadyMega.name,
+          from: unreadyMega.from,
+          cp: unreadyMega.cp,
+          iv: unreadyMega.iv,
+          dps: Math.round(unreadyMega.dps * 100) / 100,
+          status: a.status,
+          status_label: a.statusLabel,
+          needs: a.tmActions.length > 0 ? a.tmActions : a.upgradeHint ? [a.upgradeHint] : [],
+        });
+      }
+    }
     for (const p of sortedProposals) {
       if (p.atype !== atype || !p.isMega || !p.megaCand) continue;
       if (allocResultById.get(p.id)?.status === 'READY') continue;
@@ -1720,7 +1981,7 @@ export function buildRaidTeams(
     };
     const viewB = {
       entries: viewBL40Entries,
-      mega: viewBMegaCandL40 ? viewBMega : null,
+      mega: viewBMegaL40,
       filled: vbL40Filled,
       total: teamSize,
       avg_team_dps: vbL40Avg,
@@ -2551,8 +2812,15 @@ function buildWishlistMega(
       const base = megaBaseSid(megaSid);
       const sp = dex.byId.get(megaSid);
       // Every kept Pokémon of this family (the base Pokémon AND its pre-evolutions) is judged for this exact form.
-      const judged = (owners.bySid.get(base) || [])
-        .filter((m) => !m.is_shadow)
+      const familySids = new Set<string>([base]);
+      for (const sid of [...owners.bySid.keys(), ...owners.undecidedBySid.keys()]) {
+        if (sid !== base && dex.familyMegaInfo(sid).includes(megaSid)) familySids.add(sid);
+      }
+      const familyOwned = (map: Map<string, MonModel[]>) =>
+        Array.from(familySids)
+          .flatMap((sid) => map.get(sid) || [])
+          .filter((m) => !m.is_shadow);
+      const judged = familyOwned(owners.bySid)
         .map((m) => ({ m, st: assessMegaForm(m, megaSid, dex, gate) }))
         .sort(
           (x, y) =>
@@ -2561,7 +2829,7 @@ function buildWishlistMega(
             y.m.iv_pct - x.m.iv_pct ||
             y.m.cp - x.m.cp,
         );
-      const rev = (owners.undecidedBySid.get(base) || []).filter((m) => !m.is_shadow);
+      const rev = familyOwned(owners.undecidedBySid);
       let status: WishlistRow['status'] = 'HUNT';
       let best: WishlistCopyBrief | null = null;
       const why: string[] = [];
@@ -2886,6 +3154,7 @@ export function computeGradeAndDetails(
       view_a: rt?.view_a,
       view_b: rt?.view_b,
       mega_candidates_not_unlocked: rt?.mega_candidates_not_unlocked,
+      after_powerup: rt?.after_powerup,
       after_investment: rt?.after_investment,
       mega: rt?.mega || null,
       mega_candidate: rt?.mega_candidate,
@@ -3130,6 +3399,7 @@ export function computeGradeAndDetails(
     const results = allocateQueue(
       sortedByImpact.map((it) => ({ id: it.id, cost: bundles.get(it.id)!, familyKeys: families.get(it.id) || [] })),
       ledger,
+      { allowRareCandy: Boolean(cfg?.allow_rare_candy_substitute) },
     );
     const byId = new Map(reportMons.map((rm) => [rm.id, rm]));
     sortedByImpact.forEach((it, i) => {
@@ -3739,9 +4009,7 @@ export function buildPriorityLists(
   byUid: Map<string, MonModel>,
   stardust: number | null,
 ): { priority: ReportJson['priority']; evolve: EvolveItem[] } {
-  const ml: PriorityEntry[] = [];
   const gl: PriorityEntry[] = [];
-  const ul: PriorityEntry[] = [];
   const glul: PriorityEntry[] = [];
   const dn: PriorityEntry[] = [];
   const evolve: EvolveItem[] = [];
@@ -3828,20 +4096,16 @@ export function buildPriorityLists(
     }
   }
 
-  ml.sort((a, b) => a.combined - b.combined);
   gl.sort((a, b) => a.combined - b.combined);
-  ul.sort((a, b) => a.combined - b.combined);
   glul.sort((a, b) => a.combined - b.combined);
-  const spendFirst = [...ml, ...glul]
+  const spendFirst = [...glul]
     .filter((x) => !stardust || x.dust <= stardust)
     .sort((a, b) => a.dust - b.dust || a.combined - b.combined)
     .slice(0, 12);
 
   return {
     priority: {
-      ml: ml.slice(0, 40),
       gl: gl.slice(0, 40),
-      ul: ul.slice(0, 40),
       glul: glul.slice(0, 40),
       dn: dn.slice(0, 30),
       spend_first: spendFirst,
@@ -4074,6 +4338,7 @@ export function buildFullReport(params: {
       moves_need: movesNeeded(dex.pve, m),
       best_pvp: m.best_pvp ? `${m.best_pvp.league} #${m.best_pvp.species_rank} (IV #${m.best_pvp.iv_rank})` : '',
       why: m.why_keep,
+      offline_transfer_blocked: m.offline_transfer_blocked || undefined,
       warnings: m.warnings,
       search: ingameSearch(m, spLabel),
       cost_dust: costs.dust,
@@ -4282,6 +4547,8 @@ export function buildFullReport(params: {
       pve_model: dex.pve.ok ? 'PokeMiners PvE GameMaster' : 'PvPoke Fallback Model',
       source: remote.sourceLabel,
       sorter: 'pogo-sorter-js 2.0',
+      offline_fallback: isOfflineFallbackSource(remote.sourceLabel),
+      transfer_blocked: mons.filter((m) => m.offline_transfer_blocked).length,
     },
     counts: {
       verdicts,
@@ -4323,7 +4590,10 @@ export function buildFullReport(params: {
     tag_audit: tagAudit,
     mega_optimizer: megaOptimizer,
     curated_megas: curatedMegas,
-    resource_ledger: summarizeLedger(resourceLedger),
+    resource_ledger: summarizeLedger(resourceLedger, {
+      species_candy: (grade.level_these || []).reduce((s, it) => s + Number(it.cost_bundle?.species_candy || it.cost?.candy || 0), 0),
+      species_xl_candy: (grade.level_these || []).reduce((s, it) => s + Number(it.cost_bundle?.species_xl_candy || it.cost?.xl || 0), 0),
+    }),
     resource_ledger_data: resourceLedger,
     buddy_planner: buddyPlanner,
     items_audit: itemsAudit,
@@ -4362,6 +4632,10 @@ export function buildFullReport(params: {
         active_this_season: Boolean(def.active_this_season),
         mega_allowed: Boolean(def.mega_allowed),
         theme_rule: def.theme_rule,
+        ranking_loaded:
+          key === 'open_gl'
+            ? (remote.ranks[1500]?.length ?? 0) > 0
+            : (remote.cupRanks[key]?.length ?? 0) > 0,
       })),
       user_cfg: cfg as unknown as Record<string, unknown>,
     },

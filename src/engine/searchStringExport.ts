@@ -432,7 +432,7 @@ export function buildSearchStringExport(report: ReportJson): SearchStringExport 
       // It is exact only after those tags exist in the game.
       const otherTags = CORE_VERDICT_ORDER.filter((v) => v !== 'KEEP').map((v) => CORE_TAGS[v]);
       const query = otherTags.map((t) => `!#${t}`).join('&');
-      const excludedVerdicts = new Set(CORE_VERDICT_ORDER.filter((v) => v !== 'KEEP'));
+      const excludedVerdicts = new Set<VerdictType>(CORE_VERDICT_ORDER.filter((v) => v !== 'KEEP'));
       const returnedMons = mons.filter((m) => !excludedVerdicts.has(m.verdict));
       groups.push(
         makeGroup({

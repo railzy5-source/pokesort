@@ -459,6 +459,7 @@ export async function loadRemoteGameData(opts: {
   onProgress?.({ stage: 'Loading active cup rankings...', pct: 25 });
   const cupRanks: Record<string, PvPokeRankingEntry[]> = {};
   const cupGroups: Record<string, PvPokeRankingEntry[]> = {};
+  const cupRankingMissing: Record<string, string> = {};
   for (const ck of cupKeys) {
     const spec = BASE_CUPS[ck];
     if (!spec) continue;
@@ -472,6 +473,8 @@ export async function loadRemoteGameData(opts: {
       cupRanks[ck] = rRows.sort((a, b) => (b.score ?? b.rating ?? 0) - (a.score ?? a.rating ?? 0));
     } else if (fallback.cupRanks[ck]) {
       cupRanks[ck] = fallback.cupRanks[ck];
+    } else {
+      cupRankingMissing[ck] = rc.data == null ? 'ranking file not found (404 or network error)' : 'ranking file is empty';
     }
 
     const gc = await getPvPokeCached<unknown>(`groups/${spec.file}.json`, refresh, offlineOnly);
@@ -605,6 +608,7 @@ export async function loadRemoteGameData(opts: {
     groups,
     cupRanks,
     cupGroups,
+    cupRankingMissing,
     pveMoves,
     pveOk,
     evolveCosts: evolveCosts && Object.keys(evolveCosts).length > 50 ? evolveCosts : undefined,

@@ -4,10 +4,11 @@ import { computeCp } from './cpmTable';
 import {
   buildMergedConfig,
   getActiveLeaguesAndCups,
+  filterCupsWithRankingData,
 } from './defaultConfig';
 import { loadRemoteGameData } from './gameDataClient';
 import { isCuratedMega } from './megaCurated';
-import { buildOfflineFallbackData } from './offlineFallback';
+import { buildOfflineFallbackData, isOfflineFallbackSource } from './offlineFallback';
 import {
   applyVariantRules,
   applyMaxGate,
@@ -53,14 +54,19 @@ export function analyzePgsExport(
   remoteData: RemoteGameData,
   onStage?: (stage: string, pct: number) => void,
   externalRaidRankings?: TypeRankingMap | null,
+  opts?: { offlineFallback?: boolean },
 ): ReportJson {
+  // Offline fallback data gives very different verdicts, so TRANSFER is not safe there.
+  const offlineFallback = opts?.offlineFallback ?? isOfflineFallbackSource(remoteData.sourceLabel);
   onStage?.('Parsing PGSStats collection…', 15);
   const parsed = parsePgsExport(rawExport);
   // Real evolution costs from the game master (null = built-in table, shown as "estimated")
   setLiveEvolveCosts(remoteData.evolveCosts);
   setLiveSecondMoveCosts(remoteData.secondMoveCosts);
   const cfg: PogoConfig = buildMergedConfig(userCfg);
-  const { caps, cups } = getActiveLeaguesAndCups(cfg);
+  const { caps, cups: configuredCups } = getActiveLeaguesAndCups(cfg);
+  // A cup is only active when its PvPoke ranking data really loaded (404 / empty = not active).
+  const cups = filterCupsWithRankingData(configuredCups, remoteData);
 
   onStage?.('Building PvP & PvE species tables…', 35);
   const pveCtx = createPveContext(remoteData, cfg);
@@ -249,6 +255,18 @@ export function analyzePgsExport(
     );
   }
 
+  // Safety: in offline fallback mode, block every TRANSFER verdict (downgrade to REVIEW).
+  if (offlineFallback) {
+    for (const m of mons) {
+      if (m.verdict !== 'TRANSFER') continue;
+      m.verdict = 'REVIEW';
+      m.offline_transfer_blocked = true;
+      m.why_keep = m.why_keep
+        ? `${m.why_keep} · Offline data: transfer blocked`
+        : 'Offline data: transfer blocked until live game data loads.';
+    }
+  }
+
   onStage?.('Generating teams, trade/buddy insights, briefing & self-check audit…', 90);
   const report = buildFullReport({
     rawData: parsed.rawData,
@@ -309,6 +327,9 @@ export async function runFullAnalysis(
     }
   }
 
+  const offlineFallback =
+    Boolean(options.useOfflineFallbackOnly) || isOfflineFallbackSource(remote.sourceLabel);
+
   const report = analyzePgsExport(
     rawExport,
     userCfg,
@@ -317,6 +338,7 @@ export async function runFullAnalysis(
       options.onProgress?.({ stage, pct });
     },
     pbRankings,
+    { offlineFallback },
   );
 
   return { report, remote };
