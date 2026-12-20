@@ -797,7 +797,25 @@ export function buildTagAudit(mons: MonModel[]): TagAuditData {
     }
   }
 
-  const untaggedBuildQuery = buildSafeSearchChunks(untaggedBuildMons.slice(0, 60), mons, '')[0]?.query || '';
+  // Quick-tagging searches: one group per recommended tag, never one combined string
+  // across Mega/Trade/PvP/Raid. Each group can hold several chunks only when one tag's
+  // species+CP list exceeds the search length limit; every chunk still applies that one tag.
+  const untaggedByTag = new Map<string, MonModel[]>();
+  for (const m of untaggedBuildMons) {
+    const recTag = m.verdict === 'BUILD_PVP' ? 'PvP' : m.verdict.replace('BUILD_', '');
+    const list = untaggedByTag.get(recTag) || [];
+    list.push(m);
+    untaggedByTag.set(recTag, list);
+  }
+  const untaggedBuildSearches = Array.from(untaggedByTag.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([tag, list]) => ({
+      tag,
+      count: list.length,
+      chunks: buildSafeSearchChunks(list, mons, ''),
+    }));
+  const untaggedBuildQuery =
+    buildSafeSearchChunks(untaggedBuildMons.slice(0, 60), mons, '')[0]?.query || '';
   const transferTaggedQuery = buildSafeSearchChunks(transferTaggedMons.slice(0, 60), mons, '')[0]?.query || '';
 
   return {
@@ -807,6 +825,7 @@ export function buildTagAudit(mons: MonModel[]): TagAuditData {
     untagged_build_count: untaggedBuilds,
     mismatches: mismatches.slice(0, 200),
     untagged_build_search: untaggedBuildQuery,
+    untagged_build_searches: untaggedBuildSearches,
     transfer_tagged_search: transferTaggedQuery,
   };
 }

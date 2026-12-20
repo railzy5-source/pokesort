@@ -291,6 +291,10 @@ function buildTeamsForKey(
   const cupKey = isCup ? String(key) : undefined;
 
   const teams: LeagueTeamsBlock['teams'] = [];
+  // One team per format (league or cup). This set is local to this call, so a Pokémon
+  // that is on an Open Great League team can still qualify for and appear on cup teams,
+  // and the same team can recur across different formats when it qualifies. Only an
+  // exact duplicate of this same format's team is blocked.
   const usedTriples = new Set<string>();
   const usedMonsCount = new Map<string, number>();
 
@@ -307,7 +311,9 @@ function buildTeamsForKey(
             continue;
           }
           const trio = [topPool[i], topPool[j], topPool[k]];
-          const sig = trio.map((x) => x.m.uid).sort().join('|');
+          // Team identity is the set of target species, not the copy IDs: the same team
+          // must not repeat within this format, even if a different copy were picked.
+          const sig = trio.map((x) => x.e.sid).sort().join('|');
           if (usedTriples.has(sig)) continue;
 
           const pv = scorePrecomputedTriplePvPoke(
@@ -332,7 +338,7 @@ function buildTeamsForKey(
 
     if (!bestTriple || !bestOverview) break;
     const bestCohesion = buildTeamCohesionFromPvPoke(bestTriple, bestOverview, threatsTotal);
-    const sig = bestTriple.map((x) => x.m.uid).sort().join('|');
+    const sig = bestTriple.map((x) => x.e.sid).sort().join('|');
     usedTriples.add(sig);
     for (const x of bestTriple) {
       usedMonsCount.set(x.m.uid, (usedMonsCount.get(x.m.uid) || 0) + 1);

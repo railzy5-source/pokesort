@@ -2350,6 +2350,13 @@ export interface TagAuditMismatch {
   recommended_tag?: string;
 }
 
+export interface TagAuditSearchGroup {
+  /** The single in-game tag this search is meant to apply (PvP, Mega, Raid, Max). */
+  tag: string;
+  count: number;
+  chunks: { index: number; count: number; query: string; length: number }[];
+}
+
 export interface TagAuditData {
   total_mismatches: number;
   wrong_cap_count: number;
@@ -2357,6 +2364,8 @@ export interface TagAuditData {
   untagged_build_count: number;
   mismatches: TagAuditMismatch[];
   untagged_build_search: string;
+  /** One search per recommended tag, so quick tagging applies one tag at a time. */
+  untagged_build_searches: TagAuditSearchGroup[];
   transfer_tagged_search: string;
 }
 
