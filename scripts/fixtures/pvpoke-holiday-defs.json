@@ -1,0 +1,43 @@
+{
+  "description": "Exact PvPoke Holiday Cup species types/base stats and move data used by the simulator validation fixture. Both engines use these same inputs.",
+  "species": {
+    "annihilape": { "types": ["fighting", "ghost"], "baseStats": { "atk": 220, "def": 178, "hp": 242 } },
+    "aurorus": { "types": ["rock", "ice"], "baseStats": { "atk": 186, "def": 163, "hp": 265 } },
+    "cetitan": { "types": ["ice", "none"], "baseStats": { "atk": 208, "def": 123, "hp": 347 } },
+    "doublade": { "types": ["steel", "ghost"], "baseStats": { "atk": 188, "def": 206, "hp": 153 } },
+    "dunsparce": { "types": ["normal", "none"], "baseStats": { "atk": 131, "def": 128, "hp": 225 } },
+    "furret": { "types": ["normal", "none"], "baseStats": { "atk": 148, "def": 125, "hp": 198 } },
+    "lopunny": { "types": ["normal", "none"], "baseStats": { "atk": 156, "def": 194, "hp": 163 } },
+    "ninetales_alolan": { "types": ["ice", "fairy"], "baseStats": { "atk": 170, "def": 193, "hp": 177 } },
+    "pyroar": { "types": ["fire", "normal"], "baseStats": { "atk": 221, "def": 149, "hp": 200 } },
+    "sableye": { "types": ["dark", "ghost"], "baseStats": { "atk": 141, "def": 136, "hp": 137 } },
+    "vigoroth": { "types": ["normal", "none"], "baseStats": { "atk": 159, "def": 145, "hp": 190 } }
+  },
+  "moves": {
+    "BRICK_BREAK": { "type": "fighting", "power": 50, "energy": 40, "energyGain": 0, "turns": 1, "buffs": [0, -1], "buffTarget": "opponent", "buffApplyChance": 1 },
+    "CHILLING_WATER": { "type": "water", "power": 60, "energy": 45, "energyGain": 0, "turns": 1, "buffs": [-1, 0], "buffTarget": "opponent", "buffApplyChance": 1 },
+    "DARK_PULSE": { "type": "dark", "power": 80, "energy": 45, "energyGain": 0, "turns": 1, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "DRILL_RUN": { "type": "ground", "power": 70, "energy": 40, "energyGain": 0, "turns": 1, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "FOUL_PLAY": { "type": "dark", "power": 65, "energy": 40, "energyGain": 0, "turns": 1, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "ICE_PUNCH": { "type": "ice", "power": 60, "energy": 40, "energyGain": 0, "turns": 1, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "ICICLE_SPEAR": { "type": "ice", "power": 70, "energy": 40, "energyGain": 0, "turns": 1, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "INCINERATE": { "type": "fire", "power": 20, "energy": 0, "energyGain": 20, "turns": 5, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "IRON_HEAD": { "type": "steel", "power": 85, "energy": 50, "energyGain": 0, "turns": 1, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "LOW_KICK": { "type": "fighting", "power": 6, "energy": 0, "energyGain": 8, "turns": 2, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "METEOR_BEAM": { "type": "rock", "power": 120, "energy": 60, "energyGain": 0, "turns": 1, "buffs": [1, 0], "buffTarget": "self", "buffApplyChance": 1 },
+    "POWDER_SNOW": { "type": "ice", "power": 6, "energy": 0, "energyGain": 8, "turns": 2, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "POWER_GEM": { "type": "rock", "power": 85, "energy": 50, "energyGain": 0, "turns": 1, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "RAGE_FIST": { "type": "ghost", "power": 55, "energy": 40, "energyGain": 0, "turns": 1, "buffs": [1, 0], "buffTarget": "self", "buffApplyChance": 1 },
+    "ROCK_SLIDE": { "type": "rock", "power": 70, "energy": 40, "energyGain": 0, "turns": 1, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "ROLLOUT": { "type": "rock", "power": 7, "energy": 0, "energyGain": 13, "turns": 3, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "SACRED_SWORD": { "type": "fighting", "power": 60, "energy": 35, "energyGain": 0, "turns": 1, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "SCRATCH": { "type": "normal", "power": 3, "energy": 0, "energyGain": 4, "turns": 1, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "SHADOW_CLAW": { "type": "ghost", "power": 6, "energy": 0, "energyGain": 8, "turns": 2, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "SUCKER_PUNCH": { "type": "dark", "power": 8, "energy": 0, "energyGain": 7, "turns": 2, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "SUPER_POWER": { "type": "fighting", "power": 85, "energy": 40, "energyGain": 0, "turns": 1, "buffs": [-1, -1], "buffTarget": "self", "buffApplyChance": 1 },
+    "SWIFT": { "type": "normal", "power": 55, "energy": 35, "energyGain": 0, "turns": 1, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "THUNDER_PUNCH": { "type": "electric", "power": 60, "energy": 40, "energyGain": 0, "turns": 1, "buffs": null, "buffTarget": null, "buffApplyChance": 0 },
+    "TRIPLE_AXEL": { "type": "ice", "power": 60, "energy": 40, "energyGain": 0, "turns": 1, "buffs": [1, 0], "buffTarget": "self", "buffApplyChance": 1 },
+    "WEATHER_BALL_ICE": { "type": "ice", "power": 60, "energy": 35, "energyGain": 0, "turns": 1, "buffs": null, "buffTarget": null, "buffApplyChance": 0 }
+  }
+}

@@ -1,0 +1,522 @@
+{
+  "description": "Historical Freebuff Holiday Cup exact team and 40-opponent 1-shield matchup ratings. Captured before the Weighted Matchup Quality / Meta Coverage label split. Used to prove the existing calculation is unchanged.",
+  "team": {
+    "name": "Lopunny / Sableye / Dunsparce",
+    "members": [
+      {
+        "name": "Lopunny",
+        "sid": "lopunny",
+        "iv": "0/15/14",
+        "level": 28,
+        "moves": [
+          "LOW_KICK",
+          "TRIPLE_AXEL",
+          "THUNDER_PUNCH"
+        ]
+      },
+      {
+        "name": "Sableye",
+        "sid": "sableye",
+        "iv": "0/15/15",
+        "level": 49.5,
+        "moves": [
+          "SHADOW_CLAW",
+          "FOUL_PLAY",
+          "POWER_GEM"
+        ]
+      },
+      {
+        "name": "Dunsparce",
+        "sid": "dunsparce",
+        "iv": "0/14/12",
+        "level": 40,
+        "moves": [
+          "ROLLOUT",
+          "DRILL_RUN",
+          "ROCK_SLIDE"
+        ]
+      }
+    ],
+    "bulks": [
+      18467.35,
+      16066.49,
+      20985.63
+    ],
+    "safeties": [
+      91.4,
+      91.4,
+      91.4
+    ],
+    "consistencies": [
+      98.4,
+      98.4,
+      98.4
+    ]
+  },
+  "opponents": [
+    {
+      "name": "Aegislash (Shield)",
+      "sid": "aegislash_shield",
+      "rank": 1,
+      "weight": 0.04723,
+      "oppRatings": [
+        412,
+        62,
+        192
+      ]
+    },
+    {
+      "name": "Mimikyu",
+      "sid": "mimikyu",
+      "rank": 37,
+      "weight": 0.04723,
+      "oppRatings": [
+        208,
+        200,
+        149
+      ]
+    },
+    {
+      "name": "Corsola (Galarian)",
+      "sid": "corsola_galarian",
+      "rank": 6,
+      "weight": 0.03851,
+      "oppRatings": [
+        312,
+        255,
+        441
+      ]
+    },
+    {
+      "name": "Dusknoir",
+      "sid": "dusknoir_shadow",
+      "rank": 14,
+      "weight": 0.02778,
+      "oppRatings": [
+        231,
+        263,
+        195
+      ]
+    },
+    {
+      "name": "Jellicent",
+      "sid": "jellicent",
+      "rank": 16,
+      "weight": 0.025603,
+      "oppRatings": [
+        452,
+        122,
+        406
+      ]
+    },
+    {
+      "name": "Snorlax",
+      "sid": "snorlax",
+      "rank": 38,
+      "weight": 0.043527,
+      "oppRatings": [
+        392,
+        295,
+        473
+      ]
+    },
+    {
+      "name": "Corviknight",
+      "sid": "corviknight",
+      "rank": 7,
+      "weight": 0.036969,
+      "oppRatings": [
+        260,
+        397,
+        451
+      ]
+    },
+    {
+      "name": "Dewgong",
+      "sid": "dewgong",
+      "rank": 9,
+      "weight": 0.034071,
+      "oppRatings": [
+        331,
+        385,
+        302
+      ]
+    },
+    {
+      "name": "Aurorus",
+      "sid": "aurorus",
+      "rank": 4,
+      "weight": 0.041786,
+      "oppRatings": [
+        324,
+        561,
+        454
+      ]
+    },
+    {
+      "name": "Annihilape",
+      "sid": "annihilape",
+      "rank": 2,
+      "weight": 0.04534,
+      "oppRatings": [
+        684,
+        330,
+        721
+      ]
+    },
+    {
+      "name": "Diggersby",
+      "sid": "diggersby",
+      "rank": 10,
+      "weight": 0.032708,
+      "oppRatings": [
+        268,
+        502,
+        591
+      ]
+    },
+    {
+      "name": "Marowak (Alolan)",
+      "sid": "marowak_alolan",
+      "rank": 20,
+      "weight": 0.021745,
+      "oppRatings": [
+        625,
+        192,
+        339
+      ]
+    },
+    {
+      "name": "Dusclops",
+      "sid": "dusclops",
+      "rank": 13,
+      "weight": 0.028938,
+      "oppRatings": [
+        380,
+        303,
+        360
+      ]
+    },
+    {
+      "name": "Doublade",
+      "sid": "doublade",
+      "rank": 11,
+      "weight": 0.0314,
+      "oppRatings": [
+        714,
+        295,
+        614
+      ]
+    },
+    {
+      "name": "Talonflame",
+      "sid": "talonflame",
+      "rank": 28,
+      "weight": 0.015687,
+      "oppRatings": [
+        212,
+        240,
+        184
+      ]
+    },
+    {
+      "name": "Dunsparce",
+      "sid": "dunsparce",
+      "rank": 12,
+      "weight": 0.030144,
+      "oppRatings": [
+        296,
+        595,
+        581
+      ]
+    },
+    {
+      "name": "Charjabug",
+      "sid": "charjabug",
+      "rank": 5,
+      "weight": 0.040114,
+      "oppRatings": [
+        416,
+        464,
+        368
+      ]
+    },
+    {
+      "name": "Cradily",
+      "sid": "cradily",
+      "rank": 8,
+      "weight": 0.035491,
+      "oppRatings": [
+        352,
+        385,
+        590
+      ]
+    },
+    {
+      "name": "Morpeko (Full Belly)",
+      "sid": "morpeko_full_belly",
+      "rank": 21,
+      "weight": 0.020876,
+      "oppRatings": [
+        280,
+        437,
+        272
+      ]
+    },
+    {
+      "name": "Lapras",
+      "sid": "lapras",
+      "rank": 17,
+      "weight": 0.024578,
+      "oppRatings": [
+        420,
+        326,
+        318
+      ]
+    },
+    {
+      "name": "Mandibuzz",
+      "sid": "mandibuzz",
+      "rank": 19,
+      "weight": 0.022651,
+      "oppRatings": [
+        280,
+        700,
+        409
+      ]
+    },
+    {
+      "name": "Lickilicky",
+      "sid": "lickilicky",
+      "rank": 40,
+      "weight": 0.022651,
+      "oppRatings": [
+        312,
+        342,
+        593
+      ]
+    },
+    {
+      "name": "Pachirisu",
+      "sid": "pachirisu",
+      "rank": 39,
+      "weight": 0.023595,
+      "oppRatings": [
+        335,
+        377,
+        382
+      ]
+    },
+    {
+      "name": "Sableye",
+      "sid": "sableye",
+      "rank": 23,
+      "weight": 0.019239,
+      "oppRatings": [
+        292,
+        492,
+        393
+      ]
+    },
+    {
+      "name": "Skeledirge",
+      "sid": "skeledirge",
+      "rank": 26,
+      "weight": 0.017021,
+      "oppRatings": [
+        583,
+        240,
+        500
+      ]
+    },
+    {
+      "name": "Furret",
+      "sid": "furret",
+      "rank": 15,
+      "weight": 0.026669,
+      "oppRatings": [
+        400,
+        362,
+        550
+      ]
+    },
+    {
+      "name": "Litleo",
+      "sid": "litleo",
+      "rank": 18,
+      "weight": 0.023595,
+      "oppRatings": [
+        460,
+        636,
+        355
+      ]
+    },
+    {
+      "name": "Sandslash (Alolan)",
+      "sid": "sandslash_alolan",
+      "rank": 25,
+      "weight": 0.017731,
+      "oppRatings": [
+        312,
+        472,
+        512
+      ]
+    },
+    {
+      "name": "Cetitan",
+      "sid": "cetitan",
+      "rank": 35,
+      "weight": 0.011788,
+      "oppRatings": [
+        339,
+        377,
+        302
+      ]
+    },
+    {
+      "name": "Oranguru",
+      "sid": "oranguru",
+      "rank": 37,
+      "weight": 0.010864,
+      "oppRatings": [
+        400,
+        275,
+        557
+      ]
+    },
+    {
+      "name": "Pyroar",
+      "sid": "pyroar",
+      "rank": 30,
+      "weight": 0.014457,
+      "oppRatings": [
+        404,
+        610,
+        344
+      ]
+    },
+    {
+      "name": "Charizard",
+      "sid": "charizard_shadow",
+      "rank": 39,
+      "weight": 0.010012,
+      "oppRatings": [
+        416,
+        393,
+        315
+      ]
+    },
+    {
+      "name": "Walrein",
+      "sid": "walrein",
+      "rank": 29,
+      "weight": 0.015059,
+      "oppRatings": [
+        380,
+        492,
+        497
+      ]
+    },
+    {
+      "name": "Stunfisk",
+      "sid": "stunfisk",
+      "rank": 27,
+      "weight": 0.016341,
+      "oppRatings": [
+        424,
+        456,
+        467
+      ]
+    },
+    {
+      "name": "Eelektrik",
+      "sid": "eelektrik",
+      "rank": 36,
+      "weight": 0.011316,
+      "oppRatings": [
+        552,
+        401,
+        441
+      ]
+    },
+    {
+      "name": "Vigoroth",
+      "sid": "vigoroth",
+      "rank": 31,
+      "weight": 0.013879,
+      "oppRatings": [
+        436,
+        484,
+        677
+      ]
+    },
+    {
+      "name": "Ninetales (Alolan)",
+      "sid": "ninetales_alolan",
+      "rank": 22,
+      "weight": 0.020041,
+      "oppRatings": [
+        641,
+        600,
+        459
+      ]
+    },
+    {
+      "name": "Froslass",
+      "sid": "froslass",
+      "rank": 40,
+      "weight": 0.009612,
+      "oppRatings": [
+        674,
+        448,
+        562
+      ]
+    },
+    {
+      "name": "Wigglytuff",
+      "sid": "wigglytuff",
+      "rank": 38,
+      "weight": 0.010429,
+      "oppRatings": [
+        460,
+        794,
+        470
+      ]
+    },
+    {
+      "name": "Lopunny",
+      "sid": "lopunny",
+      "rank": 32,
+      "weight": 0.013324,
+      "oppRatings": [
+        500,
+        700,
+        696
+      ]
+    }
+  ],
+  "expected": {
+    "weightedMatchupQualityPct": 47.4,
+    "weightedMatchupQualityGrade": "F",
+    "score": 74.5,
+    "answerCounts": {
+      "excellent": 19,
+      "good": 13,
+      "fragile": 7,
+      "uncovered": 1,
+      "tie_matchups": 2,
+      "tie_rows": 2
+    },
+    "metaCoveragePct": 97.5,
+    "weightedMetaCoveragePct": 98.7,
+    "metaCoverageAnswered": 39,
+    "metaCoverageTotal": 40,
+    "metaCoverageUnanswered": 1,
+    "metaCoverageByAnswerCount": {
+      "one": 7,
+      "two": 13,
+      "three": 19
+    },
+    "sharedWeaknesses": 0
+  }
+}
