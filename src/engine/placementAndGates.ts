@@ -1105,16 +1105,34 @@ export function classifyMons(
           eligible = false;
           ineligibleReason = `base CP exceeds ${cap}`;
         } else {
+          const isCurrentSpecies = d === m.species.speciesId;
           const bestLvl = bestPvpLevel(sp.baseStats, cap, m.a, m.d, m.s);
           if (!bestLvl) {
-            eligible = false;
-            ineligibleReason = `cannot fit under ${cap} CP`;
+            if (isCurrentSpecies && m.cp <= cap) {
+              // The specimen itself is already under the cap; its current CP is legal.
+              targetLv = m.level;
+              targetCp = m.cp;
+            } else {
+              eligible = false;
+              ineligibleReason = `cannot fit under ${cap} CP`;
+            }
+          } else if (isCurrentSpecies) {
+            // CP <= cap is the real rule for the current species. A calculated target level
+            // below the current level (for example from rounding) never removes a legal specimen.
+            if (m.level > bestLvl[0] + 0.01) {
+              targetLv = m.level;
+              targetCp = m.cp;
+            } else {
+              targetLv = bestLvl[0];
+              targetCp = bestLvl[1];
+            }
           } else {
             targetLv = bestLvl[0];
             targetCp = bestLvl[1];
-            if (m.level > targetLv + 0.01) {
+            if (m.level > bestLvl[0] + 0.01) {
               eligible = false;
-              ineligibleReason = `already L${m.level} > target L${targetLv}`;
+              const evolvedCp = computeCp(sp.baseStats, m.a, m.d, m.s, m.level);
+              ineligibleReason = `already L${m.level}; evolved form ${sp.speciesName} would be CP ${evolvedCp ?? '>' + cap} at this level (max L${bestLvl[0]} for <=${cap} CP)`;
             }
           }
         }
@@ -1205,17 +1223,32 @@ export function classifyMons(
         if (!eligible) {
           ineligibleReason = `CP ${m.cp} already over ${cap}`;
         } else {
+          const isCurrentSpecies = d === m.species.speciesId;
           const bestLvl = bestPvpLevel(sp.baseStats, cap, m.a, m.d, m.s);
           if (!bestLvl) {
-            eligible = false;
-            ineligibleReason = `cannot fit under ${cap} CP`;
-          } else if (m.level > bestLvl[0] + 0.01) {
-            eligible = false;
-            ineligibleReason = `already L${m.level} > target L${bestLvl[0]}`;
+            if (isCurrentSpecies) {
+              targetLv = m.level;
+              targetCp = m.cp;
+            } else {
+              eligible = false;
+              ineligibleReason = `cannot fit under ${cap} CP`;
+            }
+          } else if (isCurrentSpecies) {
+            if (m.level > bestLvl[0] + 0.01) {
+              targetLv = m.level;
+              targetCp = m.cp;
+            } else {
+              targetLv = bestLvl[0];
+              targetCp = bestLvl[1];
+            }
           } else {
             targetLv = bestLvl[0];
             targetCp = bestLvl[1];
-            // IV rank is a scoring input, not an eligibility gate.
+            if (m.level > bestLvl[0] + 0.01) {
+              eligible = false;
+              const evolvedCp = computeCp(sp.baseStats, m.a, m.d, m.s, m.level);
+              ineligibleReason = `already L${m.level}; evolved form ${sp.speciesName} would be CP ${evolvedCp ?? '>' + cap} at this level (max L${bestLvl[0]} for <=${cap} CP)`;
+            }
           }
         }
         const cupMoveset = (cupMetaMap?.get(targetCupSid)?.moveset || []).slice(0, 3);

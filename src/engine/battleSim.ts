@@ -2160,11 +2160,22 @@ export interface TeamTripleSearchStats {
   combinations_skipped: number;
   skipped_reasons: { reason: string; count: number }[];
   role_arrangements_evaluated: number;
+  combinations_quality_passed: number;
+  combinations_quality_failed: number;
+  combinations_failed_coverage: number;
+  combinations_failed_score: number;
+  combinations_failed_both: number;
+  score_bands: { band: string; count: number }[];
+  quality_score_bands: { band: string; count: number }[];
+  top_performance_retained: number;
+  top_quality_retained: number;
 }
 
 export interface TeamTripleSearchResult {
   top: EvaluatedTeamTriple[];
   topQuality: EvaluatedTeamTriple[];
+  /** Every team across the complete evaluated search that passes the quality threshold. */
+  quality: EvaluatedTeamTriple[];
   stats: TeamTripleSearchStats;
 }
 
@@ -2250,7 +2261,31 @@ function buildFastRoleData(pre: PvPokeTeamPrecomputed): FastRoleData {
   return { topMeta, leadOpps, leadScore, countersMask, countersCount, beatMask, switchBase, win0, topPerf, swapVsCounters };
 }
 
-function compareTripleResults(a: EvaluatedTeamTriple, b: EvaluatedTeamTriple): number {
+const SCORE_BAND_DEFS: { label: string; min: number }[] = [
+  { label: '0-39.9', min: 0 },
+  { label: '40-49.9', min: 40 },
+  { label: '50-59.9', min: 50 },
+  { label: '60-64.9', min: 60 },
+  { label: '65-69.9', min: 65 },
+  { label: '70-74.9', min: 70 },
+  { label: '75-79.9', min: 75 },
+  { label: '80-84.9', min: 80 },
+  { label: '85-100', min: 85 },
+];
+
+function emptyScoreBands(): { band: string; count: number }[] {
+  return SCORE_BAND_DEFS.map((d) => ({ band: d.label, count: 0 }));
+}
+
+function scoreBandIndex(score: number): number {
+  let idx = 0;
+  for (let i = 0; i < SCORE_BAND_DEFS.length; i++) {
+    if (score >= SCORE_BAND_DEFS[i].min) idx = i;
+  }
+  return idx;
+}
+
+export function compareTripleResults(a: EvaluatedTeamTriple, b: EvaluatedTeamTriple): number {
   return (
     b.score - a.score ||
     b.coveragePct - a.coveragePct ||
@@ -2300,10 +2335,14 @@ export function evaluateAllTeamTriples(
   const totalCombos = n >= 3 ? (n * (n - 1) * (n - 2)) / 6 : 0;
   const top: EvaluatedTeamTriple[] = [];
   const topQuality: EvaluatedTeamTriple[] = [];
+  const qualityResults: EvaluatedTeamTriple[] = [];
+  const scoreBands = emptyScoreBands();
+  const qualityScoreBands = emptyScoreBands();
   if (n < 3 || nOpp === 0) {
     return {
       top,
       topQuality,
+      quality: qualityResults,
       stats: {
         eligible_specimens: n,
         combinations_considered: totalCombos,
@@ -2311,6 +2350,15 @@ export function evaluateAllTeamTriples(
         combinations_skipped: 0,
         skipped_reasons: [],
         role_arrangements_evaluated: 0,
+        combinations_quality_passed: 0,
+        combinations_quality_failed: 0,
+        combinations_failed_coverage: 0,
+        combinations_failed_score: 0,
+        combinations_failed_both: 0,
+        score_bands: scoreBands,
+        quality_score_bands: qualityScoreBands,
+        top_performance_retained: 0,
+        top_quality_retained: 0,
       },
     };
   }
@@ -2335,6 +2383,11 @@ export function evaluateAllTeamTriples(
 
   let skippedSameSpecies = 0;
   let evaluated = 0;
+  let qualityPassed = 0;
+  let qualityFailed = 0;
+  let failedCoverage = 0;
+  let failedScore = 0;
+  let failedBoth = 0;
   for (let i = 0; i < n - 2; i++) {
     const dexI = memberDex[i];
     const ri = pre.oppRatings[i];
@@ -2437,9 +2490,22 @@ export function evaluateAllTeamTriples(
 
         evaluated++;
         const quality = coveragePct >= qualityMinCoveragePct && score >= qualityMinScore;
+        const bandIdx = scoreBandIndex(score);
+        scoreBands[bandIdx].count++;
+        if (quality) {
+          qualityPassed++;
+          qualityScoreBands[bandIdx].count++;
+        } else {
+          qualityFailed++;
+          const covFail = coveragePct < qualityMinCoveragePct;
+          const scoreFail = score < qualityMinScore;
+          if (covFail && scoreFail) failedBoth++;
+          else if (covFail) failedCoverage++;
+          else if (scoreFail) failedScore++;
+        }
         const mightEnterTop = top.length < keepTop || score > top[top.length - 1].score;
         const mightEnterQuality = quality && (topQuality.length < keepTop || score > topQuality[topQuality.length - 1].score);
-        if (mightEnterTop || mightEnterQuality) {
+        if (quality || mightEnterTop || mightEnterQuality) {
           const item: EvaluatedTeamTriple = {
             i,
             j,
@@ -2449,6 +2515,8 @@ export function evaluateAllTeamTriples(
             roleTotal: Math.round(bestRoleTotal * 100) / 100,
             bestRolePerm: bestPerm,
           };
+          // Every quality-passing team stays in the full candidate set for recommendation selection.
+          if (quality) qualityResults.push(item);
           if (mightEnterTop) insertTopTriple(top, item, keepTop);
           if (mightEnterQuality) insertTopTriple(topQuality, item, keepTop);
         }
@@ -2459,6 +2527,7 @@ export function evaluateAllTeamTriples(
   return {
     top,
     topQuality,
+    quality: qualityResults,
     stats: {
       eligible_specimens: n,
       combinations_considered: totalCombos,
@@ -2469,6 +2538,15 @@ export function evaluateAllTeamTriples(
           ? [{ reason: 'not viable: two or three Pokémon share the same species/dex', count: skippedSameSpecies }]
           : [],
       role_arrangements_evaluated: evaluated * 6,
+      combinations_quality_passed: qualityPassed,
+      combinations_quality_failed: qualityFailed,
+      combinations_failed_coverage: failedCoverage,
+      combinations_failed_score: failedScore,
+      combinations_failed_both: failedBoth,
+      score_bands: scoreBands,
+      quality_score_bands: qualityScoreBands,
+      top_performance_retained: top.length,
+      top_quality_retained: topQuality.length,
     },
   };
 }

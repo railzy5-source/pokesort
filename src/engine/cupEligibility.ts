@@ -64,14 +64,33 @@ interface CandidateResult {
   reason: string;
 }
 
-/** Evaluate one specimen against one cup's eligibility rules (CP <= cap, types, bans, theme, Mega). */
-export function evaluateCupCandidate(m: MonModel, ctx: CandidateContext): CandidateResult {
+/**
+ * Evaluate one specimen against one cup's eligibility rules (CP <= cap, types, bans, theme, Mega).
+ * Pass opts.species to check the fielded evolution form instead of the current species.
+ */
+export function evaluateCupCandidate(
+  m: MonModel,
+  ctx: CandidateContext,
+  opts: { species?: NonNullable<MonModel['species']> } = {},
+): CandidateResult {
   const { def, dex, banned } = ctx;
-  const sp = m.species;
+  const sp = opts.species || m.species;
   if (!sp) return { ok: false, reason: 'species data not found' };
+  const evolvedFrom =
+    opts.species && m.species && opts.species.speciesId !== m.species.speciesId
+      ? m.species.speciesName
+      : null;
+  const fail = (reason: string): CandidateResult => ({
+    ok: false,
+    reason: evolvedFrom ? `evolved form ${sp.speciesName} (from ${evolvedFrom}): ${reason}` : reason,
+  });
+  const ok = (reason: string): CandidateResult => ({
+    ok: true,
+    reason: evolvedFrom ? `evolved form ${sp.speciesName} (from ${evolvedFrom}): ${reason}` : reason,
+  });
 
   const cap = Number(def.cp_cap ?? 1500);
-  if (m.cp > cap) return { ok: false, reason: `CP ${m.cp} > ${cap}` };
+  if (m.cp > cap) return fail(`CP ${m.cp} > ${cap}`);
 
   // PvPoke pads single types with "none" (e.g. ['normal', 'none']); drop it and dedupe.
   const types = Array.from(
@@ -85,17 +104,17 @@ export function evaluateCupCandidate(m: MonModel, ctx: CandidateContext): Candid
   const bannedTypes = (def.banned_types || []).map((t) => String(t).toLowerCase());
 
   if (isSpeciesBanned(sp.speciesId, banned)) {
-    return { ok: false, reason: 'banned species' };
+    return fail('banned species');
   }
   if (allowed.length > 0 && !types.some((t) => allowed.includes(t))) {
-    return { ok: false, reason: `type ${types.join('/')} not in allowed (${allowed.join('/')})` };
+    return fail(`type ${types.join('/')} not in allowed (${allowed.join('/')})`);
   }
   if (bannedTypes.length > 0 && types.some((t) => bannedTypes.includes(t))) {
-    return { ok: false, reason: `type ${types.filter((t) => bannedTypes.includes(t)).join('/')} is banned` };
+    return fail(`type ${types.filter((t) => bannedTypes.includes(t)).join('/')} is banned`);
   }
 
   if (!def.mega_allowed && (m.is_currently_mega || sp.speciesId.includes('_mega') || sp.speciesId.endsWith('_primal'))) {
-    return { ok: false, reason: 'Mega Evolution is not allowed in this cup' };
+    return fail('Mega Evolution is not allowed in this cup');
   }
 
   const reasons: string[] = [`CP ${m.cp} <= ${cap}`];
@@ -118,52 +137,52 @@ export function evaluateCupCandidate(m: MonModel, ctx: CandidateContext): Candid
       const hasParent = Boolean(fam?.parent);
       const hasEvo = (fam?.evolutions?.length ?? 0) > 0;
       if (!hasParent || !hasEvo) {
-        return { ok: false, reason: `not a middle evolution (${sp.speciesId})` };
+        return fail(`not a middle evolution (${sp.speciesId})`);
       }
       reasons.push(`middle evolution (${fam?.parent} -> ${sp.speciesId} -> ${(fam?.evolutions || []).join('/')})`);
       break;
     }
     case 'dex_range': {
       if (def.dex_region === 'hisui') {
-        return { ok: false, reason: 'Hisui dex number is missing' };
+        return fail('Hisui dex number is missing');
       }
       const [min, max] = def.dex_range || [0, 9999];
       const dexNum = Number(sp.dex ?? m.dex);
       if (!(dexNum >= min && dexNum <= max)) {
-        return { ok: false, reason: `dex #${dexNum} outside ${min}-${max}` };
+        return fail(`dex #${dexNum} outside ${min}-${max}`);
       }
       reasons.push(`dex #${dexNum} in ${min}-${max}`);
       break;
     }
     case 'single_type_only': {
       if (types.length !== 1) {
-        return { ok: false, reason: `dual-type ${types.join('/')} is not allowed` };
+        return fail(`dual-type ${types.join('/')} is not allowed`);
       }
       reasons.push(`single type ${types[0]}`);
       break;
     }
     case 'catch_season': {
       if (!CUP_SEASON_WINDOW.start_ms || !CUP_SEASON_WINDOW.end_ms) {
-        return { ok: false, reason: 'GBL season window is missing' };
+        return fail('GBL season window is missing');
       }
       const caught = Number((m.raw as Record<string, unknown>)?.creationTimeMs || 0);
       if (
         !(caught >= CUP_SEASON_WINDOW.start_ms && caught <= CUP_SEASON_WINDOW.end_ms)
       ) {
-        return { ok: false, reason: 'caught outside the current GBL season' };
+        return fail('caught outside the current GBL season');
       }
       reasons.push('caught in the current GBL season');
       break;
     }
     case 'color_red_pink':
-      return { ok: false, reason: 'Pokemon color data is missing' };
+      return fail('Pokemon color data is missing');
     case 'none':
     default:
       break;
   }
 
   reasons.push(def.mega_allowed ? 'Mega Evolution allowed' : 'Mega Evolution not allowed (base form only)');
-  return { ok: true, reason: reasons.join('; ') };
+  return ok(reasons.join('; '));
 }
 
 function movesetFor(m: MonModel, dex: Dex): string {

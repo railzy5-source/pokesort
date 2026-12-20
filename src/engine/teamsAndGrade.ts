@@ -41,6 +41,7 @@ import {
   auditSavedBattleParties,
   buildCombatant,
   type Combatant,
+  compareTripleResults,
   evaluateAllTeamTriples,
   evaluatePvPokeTeamOverview,
   type EvaluatedTeamTriple,
@@ -102,6 +103,8 @@ import {
   typeEff,
 } from './pveModel';
 import type {
+  AlternativeBuild,
+  AlternativeBuildMember,
   AuditCheck,
   BagResources,
   BriefingData,
@@ -138,6 +141,7 @@ import type {
   TeamAnswerRow,
   TeamCohesion,
   TeamCohesionHole,
+  TeamCompositionAuditEntry,
   TeamCostSummary,
   TeamMemberReport,
   TeamMovePlan,
@@ -158,6 +162,7 @@ function cohesionLetter(score: number): string {
 }
 
 const SINGLE_CHARGED_DEX = new Set([132, 201, 202, 235, 360]);
+const MAX_ALTERNATIVE_BUILDS = 5;
 
 interface MemberCostInternal {
   summary: TeamCostSummary;
@@ -718,6 +723,30 @@ export function applyRecommendationDiversityPenalty(
   };
 }
 
+function deliberateOutOfPlayReason(verdict: string): string {
+  const why: Record<string, string> = {
+    TRADE: 'marked for trading away',
+    TRANSFER: 'marked safe to transfer',
+    REVIEW: 'marked for manual review',
+  };
+  return `deliberate exclusion: verdict ${verdict} (${why[verdict] || 'out of play'}); team building only uses Pokémon that are not marked REVIEW, TRANSFER or TRADE`;
+}
+
+/** Cup legality for the fielded form of a specimen (itself or an allowed evolution). */
+function evaluateSpecimenCupLegal(
+  m: MonModel,
+  entry: NonNullable<MonModel['best_pvp']> | undefined,
+  key: number | string,
+  dex: Dex,
+  banned: Set<string>,
+): { ok: boolean; reason: string } {
+  const def = CUP_DEFINITIONS[String(key)];
+  if (!def) return { ok: false, reason: `no cup rules found for ${String(key)}` };
+  const targetSid = entry ? entry.sid.replace(/_shadow$/, '') : undefined;
+  const targetSp = (targetSid && dex.byId.get(targetSid)) || m.species || undefined;
+  return evaluateCupCandidate(m, { banned, def, dex }, { species: targetSp });
+}
+
 function buildCandidatePoolDiagnostics(
   mons: MonModel[],
   dex: Dex,
@@ -772,20 +801,21 @@ function buildCandidatePoolDiagnostics(
       verdict: m.verdict,
     };
 
+    const entry = isCup ? m.cup_pvp.find((e) => e.cup === key) : m.pvp.find((e) => e.cap === key);
+
     let cupEligible = false;
     let cupRuleReason = '';
     if (!m.species) {
       cupRuleReason = 'species data not found';
     } else if (isCup && cupDef) {
-      const res = evaluateCupCandidate(m, { banned, def: cupDef, dex });
+      // Use the fielded form (the specimen or its allowed evolution) so the report and pool agree.
+      const res = evaluateSpecimenCupLegal(m, entry, key, dex, banned);
       cupEligible = res.ok;
       cupRuleReason = res.reason;
     } else {
       cupEligible = m.cp <= cap;
       cupRuleReason = cupEligible ? `CP ${m.cp} <= ${cap}` : `CP ${m.cp} > ${cap}`;
     }
-
-    const entry = isCup ? m.cup_pvp.find((e) => e.cup === key) : m.pvp.find((e) => e.cap === key);
     const metaFields = entry
       ? {
           target_species: entry.name,
@@ -812,16 +842,13 @@ function buildCandidatePoolDiagnostics(
 
     if (!m.species) return exclude('species_data', 'species data not found');
     if (isOutOfPlay(m)) {
-      return exclude(
-        'out_of_play',
-        `verdict ${m.verdict} is out of play (REVIEW, TRANSFER and TRADE are excluded from team building)`,
-      );
+      return exclude('out_of_play', deliberateOutOfPlayReason(m.verdict));
+    }
+    if (isCup && !cupEligible) {
+      return exclude('cup_rules', cupRuleReason || `not eligible for ${leagueLabel}`);
     }
     if (!entry) {
       if (isCup) {
-        if (!cupEligible) {
-          return exclude('cup_rules', cupRuleReason || `not eligible for ${leagueLabel}`);
-        }
         const desc = dex.descendants(m.species.speciesId);
         const allowedDesc = cupSpec ? desc.filter((d) => dex.cupAllows(d, cupSpec)) : [];
         if (allowedDesc.length === 0) {
@@ -862,12 +889,38 @@ function buildCandidatePoolDiagnostics(
     );
   });
 
+  const excludedByStage: Record<string, number> = {};
+  const excludedByVerdict: Record<string, number> = { TRADE: 0, TRANSFER: 0, REVIEW: 0 };
+  const cupExcludedByStage: Record<string, number> = {};
+  const cupExcludedByVerdict: Record<string, number> = { TRADE: 0, TRANSFER: 0, REVIEW: 0 };
+  let cupExcludedTotal = 0;
+  for (const e of entries) {
+    excludedByStage[e.exclusion_stage] = (excludedByStage[e.exclusion_stage] || 0) + 1;
+    if (e.exclusion_stage === 'out_of_play') {
+      excludedByVerdict[e.verdict] = (excludedByVerdict[e.verdict] || 0) + 1;
+    }
+    if (e.cup_eligible && !e.in_candidate_pool) {
+      cupExcludedTotal++;
+      cupExcludedByStage[e.exclusion_stage] = (cupExcludedByStage[e.exclusion_stage] || 0) + 1;
+      if (e.exclusion_stage === 'out_of_play') {
+        cupExcludedByVerdict[e.verdict] = (cupExcludedByVerdict[e.verdict] || 0) + 1;
+      }
+    }
+  }
+
   return {
     inventory_total: mons.length,
     cup_eligible_count: entries.filter((e) => e.cup_eligible).length,
     qualified_count: pool.length,
     pool_size: pool.length,
     entries,
+    excluded_by_stage: excludedByStage,
+    excluded_by_verdict: excludedByVerdict,
+    cup_eligible_excluded: {
+      total: cupExcludedTotal,
+      by_stage: cupExcludedByStage,
+      by_verdict: cupExcludedByVerdict,
+    },
   };
 }
 
@@ -886,12 +939,26 @@ function buildTeamsForKey(
 
   // Every owned, in-play specimen that passes the real format rules is eligible.
   // IV rank and species rank are scoring inputs, never hard eligibility gates.
+  const cupDef = isCup ? CUP_DEFINITIONS[String(key)] : undefined;
+  const openGlTopSids = (dex.pvpRows.get(1500) || []).map(([sid]) => sid);
+  const poolBanned = cupDef
+    ? resolveCupBannedSpecies(
+        { banned_species: cupDef.banned_species || [], ban_top_open_gl: cupDef.ban_top_open_gl },
+        openGlTopSids,
+      )
+    : new Set<string>();
   const pool: { m: MonModel; e: NonNullable<MonModel['best_pvp']> }[] = [];
   for (const m of mons) {
     if (isOutOfPlay(m) || !m.species) continue;
     const entries = isCup ? m.cup_pvp : m.pvp;
     const hit = entries.find((e) => (isCup ? e.cup === key : e.cap === key) && e.eligible);
-    if (hit) pool.push({ m, e: hit });
+    if (!hit) continue;
+    // A cup specimen is legal only when its fielded form (itself or an allowed evolution) passes the cup rules.
+    if (isCup && cupDef) {
+      const legal = evaluateSpecimenCupLegal(m, hit, key, dex, poolBanned);
+      if (!legal.ok) continue;
+    }
+    pool.push({ m, e: hit });
   }
   pool.sort((a, b) => a.e.composite - b.e.composite || b.m.cp - a.m.cp);
 
@@ -944,6 +1011,7 @@ function buildTeamsForKey(
     : {
         top: [] as EvaluatedTeamTriple[],
         topQuality: [] as EvaluatedTeamTriple[],
+        quality: [] as EvaluatedTeamTriple[],
         stats: {
           eligible_specimens: pool.length,
           combinations_considered: 0,
@@ -951,6 +1019,15 @@ function buildTeamsForKey(
           combinations_skipped: 0,
           skipped_reasons: [],
           role_arrangements_evaluated: 0,
+          combinations_quality_passed: 0,
+          combinations_quality_failed: 0,
+          combinations_failed_coverage: 0,
+          combinations_failed_score: 0,
+          combinations_failed_both: 0,
+          score_bands: [],
+          quality_score_bands: [],
+          top_performance_retained: 0,
+          top_quality_retained: 0,
         },
       };
   const searchDiagnostics: TeamSearchDiagnostics = {
@@ -959,24 +1036,73 @@ function buildTeamsForKey(
     best_performance_coverage_pct: search.top[0]?.coveragePct,
     best_performance_weighted_matchup_quality_pct: search.top[0]?.coveragePct,
   };
-  const candidates: { team: LeagueTeamsBlock['teams'][number]; pv: PvPokeTeamOverview; archetypeCode: 'AAA' | 'ABB' | 'ABC' }[] = [];
-  const detailSeen = new Set<string>();
-  const detailTriples: EvaluatedTeamTriple[] = [];
-  const addDetail = (ev: EvaluatedTeamTriple) => {
-    const key3 = `${ev.i}|${ev.j}|${ev.k}`;
-    if (detailSeen.has(key3)) return;
-    detailSeen.add(key3);
-    detailTriples.push(ev);
-  };
-  const detailEach = Math.max(15, perLeague * 4);
-  search.top.slice(0, detailEach).forEach(addDetail);
-  search.topQuality.slice(0, detailEach).forEach(addDetail);
-  detailTriples.sort(
-    (a, b) => b.score - a.score || b.coveragePct - a.coveragePct || b.roleTotal - a.roleTotal || a.i - b.i || a.j - b.j || a.k - b.k,
+  const memberKeyAt = (idx: number) =>
+    `${cleanSpeciesName(pool[idx]?.e.name || '')}|${pool[idx]?.m.is_shadow ? 'shadow' : 'normal'}`;
+  const tripleTypeIds = (ev: EvaluatedTeamTriple) => [ev.i, ev.j, ev.k].map(memberKeyAt);
+  const tripleIsDiverse = (ev: EvaluatedTeamTriple, picks: EvaluatedTeamTriple[]) =>
+    picks.every((p) => isDiverseRecommendationPair(tripleTypeIds(ev), tripleTypeIds(p)));
+  // Every quality-passing team from the complete evaluated search competes for recommendation slots.
+  const qualityTriples = (search.quality || []).slice().sort(compareTripleResults);
+  interface SelectedTriple {
+    ev: EvaluatedTeamTriple;
+    tag: string;
+    qualityMet: boolean;
+    qualityRank?: number;
+  }
+  const selectedTriples: SelectedTriple[] = [];
+  let rejectedByDiversity = 0;
+  let selectedFromQuality = 0;
+  if (perLeague > 0) {
+    for (let qi = 0; qi < qualityTriples.length; qi++) {
+      if (selectedTriples.length >= perLeague) break;
+      const ev = qualityTriples[qi];
+      if (!tripleIsDiverse(ev, selectedTriples.map((s) => s.ev))) {
+        rejectedByDiversity++;
+        continue;
+      }
+      selectedTriples.push({
+        ev,
+        tag: selectedTriples.length === 0 ? 'best_overall' : 'alternative',
+        qualityMet: true,
+        qualityRank: qi + 1,
+      });
+      selectedFromQuality++;
+    }
+  }
+  const belowThresholdFallback =
+    perLeague > 0 && selectedFromQuality === 0 && qualityTriples.length === 0;
+  if (belowThresholdFallback) {
+    const fallbackTriples = (search.top || []).slice().sort(compareTripleResults);
+    for (const ev of fallbackTriples) {
+      if (selectedTriples.length >= perLeague) break;
+      if (!tripleIsDiverse(ev, selectedTriples.map((s) => s.ev))) continue;
+      selectedTriples.push({
+        ev,
+        tag: selectedTriples.length === 0 ? 'top_performance_below_threshold' : 'alternative_below_threshold',
+        qualityMet: false,
+      });
+    }
+  }
+  const qualityCandidatesRetained = qualityTriples.length;
+  const rejectedByLimitFilled = Math.max(
+    0,
+    qualityCandidatesRetained - selectedFromQuality - rejectedByDiversity,
   );
+  const limitFilled = selectedTriples.length >= perLeague;
+  const unoccupiedSlots = Math.max(0, perLeague - selectedTriples.length);
+  const selectedTripleKeys = new Set(selectedTriples.map((s) => `${s.ev.i}|${s.ev.j}|${s.ev.k}`));
+  const candidatesRemainingThatCouldFill =
+    unoccupiedSlots > 0
+      ? qualityTriples.filter(
+          (ev) =>
+            !selectedTripleKeys.has(`${ev.i}|${ev.j}|${ev.k}`) &&
+            tripleIsDiverse(ev, selectedTriples.map((s) => s.ev)),
+        ).length
+      : 0;
 
-  for (let t = 0; t < detailTriples.length && pre; t++) {
-    const ev = detailTriples[t];
+  const candidates: { team: LeagueTeamsBlock['teams'][number]; pv: PvPokeTeamOverview; archetypeCode: 'AAA' | 'ABB' | 'ABC' }[] = [];
+  for (let t = 0; t < selectedTriples.length && pre; t++) {
+    const ev = selectedTriples[t].ev;
     const bestIndices: [number, number, number] = [ev.i, ev.j, ev.k];
     const bestTriple = bestIndices.map((idx) => pool[idx]);
     const trioCombatants = bestIndices.map((idx) => topCombatants[idx]);
@@ -1089,7 +1215,6 @@ function buildTeamsForKey(
   }
 
   const selected: typeof candidates = [];
-  const remaining = candidates.slice();
   const recommendationNotes: string[] = [];
   const meetsQuality = (c: (typeof candidates)[number]) =>
     meetsRecommendationQuality(c.pv.coveragePct, c.pv.score);
@@ -1098,8 +1223,6 @@ function buildTeamsForKey(
     c.team.members.map((m) => `${m.name}|${m.shadow ? 'shadow' : 'normal'}`);
   const sharedMembers = (a: (typeof candidates)[number], b: (typeof candidates)[number]) =>
     countSharedRecommendationMembers(typeIds(a), typeIds(b));
-  const isDiverse = (c: (typeof candidates)[number]) =>
-    selected.every((s) => isDiverseRecommendationPair(typeIds(c), typeIds(s)));
   const finalizePick = (picked: (typeof candidates)[number], tag: string, qualityMet: boolean) => {
     const sharedTotal = selected.reduce((sum, s) => sum + sharedMembers(picked, s), 0);
     const scored = applyRecommendationDiversityPenalty(picked.pv.score, sharedTotal);
@@ -1116,38 +1239,6 @@ function buildTeamsForKey(
     cohesion.recommendation_tags = picked.team.recommendation_tags;
     selected.push(picked);
   };
-  const take = (
-    predicate: (c: (typeof candidates)[number]) => boolean,
-    metric: (c: (typeof candidates)[number]) => number,
-    tag: string,
-  ) => {
-    let bestIdx = -1;
-    let bestVal = -1e18;
-    for (let i = 0; i < remaining.length; i++) {
-      const c = remaining[i];
-      if (!predicate(c) || !isDiverse(c)) continue;
-      const val = metric(c);
-      if (val > bestVal) {
-        bestVal = val;
-        bestIdx = i;
-      }
-    }
-    if (bestIdx < 0) return false;
-    const [picked] = remaining.splice(bestIdx, 1);
-    finalizePick(picked, tag, meetsQuality(picked));
-    return true;
-  };
-  const noteNoPick = (category: string, predicate: (c: (typeof candidates)[number]) => boolean) => {
-    if (remaining.some(predicate)) {
-      recommendationNotes.push(
-        `${category}: no sufficiently different team is available (maximum ${MAX_SHARED_RECOMMENDATION_MEMBERS} shared member with earlier recommendations).`,
-      );
-    } else {
-      recommendationNotes.push(
-        `${category}: no suitable team found. No team met the minimum quality threshold (Weighted Matchup Quality at least ${RECOMMENDATION_MIN_COVERAGE_PCT}% and overall score at least ${RECOMMENDATION_MIN_SCORE}).`,
-      );
-    }
-  };
   const costUnitsOf = (c: (typeof candidates)[number]) => {
     const cost = c.team.cohesion?.team_cost;
     if (!cost) return Infinity;
@@ -1160,97 +1251,41 @@ function buildTeamsForKey(
       cost.unknown_costs.length * 1000
     );
   };
+  // Detailed scoring runs only on the teams chosen from the full quality-passing set.
+  for (let i = 0; i < selectedTriples.length; i++) {
+    const picked = candidates[i];
+    if (!picked) continue;
+    finalizePick(picked, selectedTriples[i].tag, selectedTriples[i].qualityMet);
+  }
 
-  if (perLeague > 0) {
-    const predicate = (c: (typeof candidates)[number]) => meetsQuality(c);
-    if (!take(predicate, (c) => c.pv.score, 'best_overall')) noteNoPick('Best overall', predicate);
+  if (belowThresholdFallback && selected.length > 0) {
+    recommendationNotes.push(
+      `Best balanced: no suitable team met the recommended quality threshold (Weighted Matchup Quality at least ${RECOMMENDATION_MIN_COVERAGE_PCT}% and overall score at least ${RECOMMENDATION_MIN_SCORE}). The highest-performance teams from the full eligible search are shown below the threshold with a warning; affordability is labelled separately and did not replace stronger teams.`,
+    );
   }
-  if (selected.length < perLeague) {
-    const predicate = (c: (typeof candidates)[number]) => meetsQuality(c);
-    if (!take(predicate, (c) => c.pv.score, 'alternative')) {
-      noteNoPick('Additional recommendation', predicate);
-    }
-  }
-  if (selected.length < perLeague) {
-    const predicate = (c: (typeof candidates)[number]) => meetsQuality(c);
-    if (!take(predicate, (c) => c.pv.score, 'alternative')) {
-      noteNoPick('Additional recommendation', predicate);
-    }
-  }
-  if (selected.length < perLeague) {
-    const predicate = (c: (typeof candidates)[number]) => meetsQuality(c);
-    let qualityPick = true;
-    if (selected.length === 0) {
-      // No team meets the quality threshold. Still show the best-performing teams from the full search, clearly labelled below threshold.
-      qualityPick = take(() => true, (c) => c.pv.score, 'top_performance_below_threshold');
-      if (qualityPick) {
-        recommendationNotes.push(
-          `Best balanced: no suitable team met the recommended quality threshold (Weighted Matchup Quality at least ${RECOMMENDATION_MIN_COVERAGE_PCT}% and overall score at least ${RECOMMENDATION_MIN_SCORE}). The highest-performance teams from the full eligible search are shown below the threshold with a warning; affordability is labelled separately and did not replace stronger teams.`,
-        );
-      }
+  if (qualityCandidatesRetained === 0) {
+    recommendationNotes.push(
+      `Best overall: no suitable team found. No team met the minimum quality threshold (Weighted Matchup Quality at least ${RECOMMENDATION_MIN_COVERAGE_PCT}% and overall score at least ${RECOMMENDATION_MIN_SCORE}).`,
+    );
+  } else if (limitFilled) {
+    if (rejectedByLimitFilled > 0) {
+      recommendationNotes.push(
+        `Recommendation limit reached: selected ${selected.length} of ${perLeague}; ${rejectedByLimitFilled} other quality-passing team${rejectedByLimitFilled === 1 ? '' : 's'} were not shown because the limit is ${perLeague}.`,
+      );
     } else {
-      qualityPick = take(predicate, (c) => c.pv.score, 'alternative');
+      recommendationNotes.push(
+        `Recommendation limit filled: selected ${selected.length} of ${perLeague} recommendations.`,
+      );
     }
-    if (!qualityPick && selected.length === 0) {
-      // No team meets the quality threshold. Show the lowest-cost non-Elite team, truthfully labelled by cost status.
-      let bestIdx = -1;
-      // Prefer a READY team first; only fall back to another cost status when no READY team exists.
-      for (const readyOnly of [true, false]) {
-        let bestCost = Infinity;
-        let bestRaw = -1e18;
-        for (let i = 0; i < remaining.length; i++) {
-          const c = remaining[i];
-          if (c.team.cohesion?.elite_tm_required || !isDiverse(c)) continue;
-          if (readyOnly && c.team.cohesion?.team_cost?.allocation_status !== 'READY') continue;
-          const cost = costUnitsOf(c);
-          if (bestIdx < 0 || cost < bestCost || (cost === bestCost && c.pv.score > bestRaw)) {
-            bestCost = cost;
-            bestRaw = c.pv.score;
-            bestIdx = i;
-          }
-        }
-        if (bestIdx >= 0) break;
-      }
-      if (bestIdx >= 0) {
-        const [picked] = remaining.splice(bestIdx, 1);
-        const status = picked.team.cohesion?.team_cost?.allocation_status;
-        const tag =
-          status === 'READY'
-            ? BELOW_THRESHOLD_READY_TAG
-            : `cheapest_${String(status || 'unknown').toLowerCase()}_below_threshold`;
-        finalizePick(picked, tag, false);
-        const statusLabel = status ? status.replace(/_/g, ' ') : 'unknown cost status';
-        recommendationNotes.push(
-          status === 'READY'
-            ? 'Best affordable: no READY team met the recommended quality threshold. The cheapest READY team is shown below the threshold; check its Weighted Matchup Quality grade, Meta Coverage and shared weaknesses.'
-            : `Best affordable: no team met the recommended quality threshold. The lowest-cost non-Elite team is shown below the threshold with cost status ${statusLabel}; check its Weighted Matchup Quality grade, Meta Coverage and shared weaknesses.`,
-        );
-      } else if (remaining.some(predicate)) {
-        recommendationNotes.push(
-          `Best affordable: no sufficiently different team is available (maximum ${MAX_SHARED_RECOMMENDATION_MEMBERS} shared member with earlier recommendations).`,
-        );
-      } else {
-        recommendationNotes.push(
-          `Best affordable: no suitable team found. No team met the minimum quality threshold (Weighted Matchup Quality at least ${RECOMMENDATION_MIN_COVERAGE_PCT}% and overall score at least ${RECOMMENDATION_MIN_SCORE}).`,
-        );
-      }
-    }
+  } else if (selected.length < perLeague) {
+    recommendationNotes.push(
+      `Additional recommendation: no sufficiently different team is available (maximum ${MAX_SHARED_RECOMMENDATION_MEMBERS} shared member with earlier recommendations).`,
+    );
   }
-  if (selected.length < perLeague && remaining.length > 0) {
-    const allowBelowThreshold = selected.length > 0 && selected.some((c) => !meetsQuality(c));
-    const fill = remaining
-      .filter((c) => (meetsQuality(c) || allowBelowThreshold) && isDiverse(c))
-      .sort((a, b) => b.pv.score - a.pv.score)
-      .slice(0, perLeague - selected.length);
-    for (const item of fill) {
-      const idx = remaining.indexOf(item);
-      if (idx >= 0) remaining.splice(idx, 1);
-      const good = meetsQuality(item);
-      finalizePick(item, good ? 'alternative' : 'alternative_below_threshold', good);
-    }
-    if (fill.length === 0) {
-      noteNoPick('Alternative', (c) => meetsQuality(c));
-    }
+  if (belowThresholdFallback && selected.length > 0 && selected.length < perLeague) {
+    recommendationNotes.push(
+      `Alternative: no sufficiently different team is available (maximum ${MAX_SHARED_RECOMMENDATION_MEMBERS} shared member with earlier recommendations).`,
+    );
   }
   // Affordability is a separate label. It never changes the performance order or removes a stronger team.
   const statusRankOf = (c: (typeof candidates)[number]) => {
@@ -1286,10 +1321,763 @@ function buildTeamsForKey(
     n: i + 1,
   }));
 
+  // Exact selection funnel: the full evaluated search competes for recommendation slots.
+  const detailedCandidatesScored = candidates.length;
+  const detailedQualityPassed = candidates.filter(meetsQuality).length;
+  const detailedQualityFailed = detailedCandidatesScored - detailedQualityPassed;
+  const qualityThresholdFailed = search.stats.combinations_quality_failed ?? 0;
+  const categoryCounts = new Map<string, number>();
+  for (const c of selected) {
+    for (const tag of c.team.recommendation_tags || []) {
+      categoryCounts.set(tag, (categoryCounts.get(tag) || 0) + 1);
+    }
+  }
+  const recommendationCategories = Array.from(categoryCounts, ([tag, count]) => ({ tag, count }));
+  const rejectedByOtherRules: { reason: string; count: number }[] = [
+    {
+      reason: `did not meet the quality threshold (Weighted Matchup Quality at least ${RECOMMENDATION_MIN_COVERAGE_PCT}% and overall score at least ${RECOMMENDATION_MIN_SCORE})`,
+      count: qualityThresholdFailed,
+    },
+  ];
+  rejectedByOtherRules.push({
+    reason: `recommendation limit reached (${perLeague})`,
+    count: rejectedByLimitFilled,
+  });
+  rejectedByOtherRules.push({
+    reason: 'build cost or affordability (shown as a label, not a filter)',
+    count: 0,
+  });
+  rejectedByOtherRules.push({
+    reason: 'missing or unavailable moves (planned and labelled, not a filter)',
+    count: 0,
+  });
+  const funnel: NonNullable<TeamSearchDiagnostics['funnel']> = [
+    { stage: 'inventory_specimens', count: mons.length },
+    { stage: 'cup_eligible_specimens', count: candidateDiagnostics.cup_eligible_count },
+    { stage: 'eligible_pool', count: pool.length },
+    { stage: 'combinations_considered', count: search.stats.combinations_considered },
+    { stage: 'combinations_skipped_same_species', count: search.stats.combinations_skipped },
+    { stage: 'combinations_evaluated', count: search.stats.combinations_evaluated },
+    { stage: 'combinations_quality_passed', count: search.stats.combinations_quality_passed ?? 0 },
+    { stage: 'combinations_quality_failed', count: qualityThresholdFailed },
+    {
+      stage: 'quality_candidates_retained_for_selection',
+      count: qualityCandidatesRetained,
+      note: 'all quality-passing teams from the full evaluated search; no top-20/top-150 shortlist',
+    },
+    {
+      stage: 'diversity_rejected',
+      count: rejectedByDiversity,
+      note: `more than ${MAX_SHARED_RECOMMENDATION_MEMBERS} shared member with an earlier recommendation`,
+    },
+    {
+      stage: 'not_selected_limit_filled',
+      count: rejectedByLimitFilled,
+      note: `recommendation limit is ${perLeague}`,
+    },
+    {
+      stage: 'detailed_candidates_scored',
+      count: detailedCandidatesScored,
+      note: 'only the selected teams are detailed-scored',
+    },
+    { stage: 'recommendations_selected', count: teams.length, note: `limit ${perLeague}` },
+  ];
+  const displayParts: string[] = [
+    `Showing ${teams.length} of up to ${perLeague} recommendations from the full evaluated search.`,
+    `${search.stats.combinations_evaluated} combinations evaluated; ${search.stats.combinations_quality_passed ?? 0} met the quality threshold and remained eligible for selection (no top-20/top-150 shortlist). ${detailedCandidatesScored} selected team${detailedCandidatesScored === 1 ? ' was' : 's were'} detailed-scored.`,
+  ];
+  if (rejectedByDiversity > 0) {
+    displayParts.push(
+      `${rejectedByDiversity} quality-passing team${rejectedByDiversity === 1 ? ' was' : 's were'} rejected by diversity filtering (maximum ${MAX_SHARED_RECOMMENDATION_MEMBERS} shared member with earlier recommendations).`,
+    );
+  }
+  if (rejectedByLimitFilled > 0) {
+    displayParts.push(
+      `${rejectedByLimitFilled} quality-passing team${rejectedByLimitFilled === 1 ? ' was' : 's were'} not selected because the recommendation limit (${perLeague}) was filled.`,
+    );
+  }
+  displayParts.push(
+    `Recommendation limit filled: ${limitFilled ? 'yes' : 'no'}; unoccupied slots: ${unoccupiedSlots}; remaining candidates that could fill an unoccupied slot: ${candidatesRemainingThatCouldFill}.`,
+  );
+  displayParts.push(
+    `Quality threshold rejected ${qualityThresholdFailed} evaluated combination${qualityThresholdFailed === 1 ? '' : 's'} (Weighted Matchup Quality at least ${RECOMMENDATION_MIN_COVERAGE_PCT}% and overall score at least ${RECOMMENDATION_MIN_SCORE}).`,
+  );
+  displayParts.push('Build-cost/affordability rejected 0 teams (it is shown as a label, not a filter).');
+  displayParts.push(
+    'Missing or unavailable moves rejected 0 teams (moves are planned and labelled with TM or Elite TM requirements, not used to remove teams).',
+  );
+  searchDiagnostics.quality_candidates_retained_for_selection = qualityCandidatesRetained;
+  searchDiagnostics.detailed_candidates_scored = detailedCandidatesScored;
+  searchDiagnostics.detail_candidates_evaluated = detailedCandidatesScored;
+  searchDiagnostics.detail_candidates_quality_passed = detailedQualityPassed;
+  searchDiagnostics.detail_candidates_quality_failed = detailedQualityFailed;
+  searchDiagnostics.rejected_by_quality_threshold = qualityThresholdFailed;
+  searchDiagnostics.rejected_by_diversity = rejectedByDiversity;
+  searchDiagnostics.rejected_by_cost = 0;
+  searchDiagnostics.rejected_by_moves = 0;
+  searchDiagnostics.rejected_by_other = rejectedByLimitFilled;
+  searchDiagnostics.rejected_by_other_rules = rejectedByOtherRules;
+  searchDiagnostics.selected_recommendations = teams.length;
+  searchDiagnostics.recommendation_limit = perLeague;
+  searchDiagnostics.recommendation_limit_filled = limitFilled;
+  searchDiagnostics.unoccupied_recommendation_slots = unoccupiedSlots;
+  searchDiagnostics.candidates_remaining_that_could_fill = candidatesRemainingThatCouldFill;
+  searchDiagnostics.max_shared_recommendation_members = MAX_SHARED_RECOMMENDATION_MEMBERS;
+  searchDiagnostics.recommendation_categories = recommendationCategories;
+  searchDiagnostics.selected_quality_ranks = selectedTriples
+    .filter((s) => s.qualityRank !== undefined)
+    .map((s) => s.qualityRank as number);
+  searchDiagnostics.funnel = funnel;
+  searchDiagnostics.display_note = displayParts.join(' ');
+
+  // Read-only audit of diversity, overlap and relaxed-rule candidates. It changes no selection rule.
+  const choose2 = (x: number) => (x >= 2 ? (x * (x - 1)) / 2 : 0);
+  const labelByKey = new Map<string, string>();
+  for (let idx = 0; idx < pool.length; idx++) {
+    labelByKey.set(
+      memberKeyAt(idx),
+      `${cleanSpeciesName(pool[idx]?.e.name || '')}${pool[idx]?.m.is_shadow ? ' (Shadow)' : ''}`,
+    );
+  }
+  const labelOfKey = (k: string) =>
+    labelByKey.get(k) ||
+    `${k.replace(/\|shadow$/, ' (Shadow)').replace(/\|normal$/, '')}`;
+  const tripleKey = (ev: EvaluatedTeamTriple) => `${ev.i}|${ev.j}|${ev.k}`;
+
+  const dexCounts = new Map<number, number>();
+  for (const x of pool) dexCounts.set(x.m.dex, (dexCounts.get(x.m.dex) || 0) + 1);
+  const e3 = (counts: Iterable<number>) => {
+    let s1 = 0;
+    let s2 = 0;
+    let s3 = 0;
+    for (const c of counts) {
+      s1 += c;
+      s2 += c * c;
+      s3 += c * c * c;
+    }
+    return (s1 * s1 * s1 - 3 * s1 * s2 + 2 * s3) / 6;
+  };
+  const evaluatedTotal = search.stats.combinations_evaluated;
+  const keyDexCounts = new Map<string, Map<number, number>>();
+  for (let i = 0; i < pool.length; i++) {
+    const k = memberKeyAt(i);
+    let m = keyDexCounts.get(k);
+    if (!m) {
+      m = new Map();
+      keyDexCounts.set(k, m);
+    }
+    const d = pool[i].m.dex;
+    m.set(d, (m.get(d) || 0) + 1);
+  }
+  const evalFreq = new Map<string, number>();
+  for (const [k, kd] of keyDexCounts) {
+    const adjusted: number[] = [];
+    for (const [d, c] of dexCounts) adjusted.push(c - (kd.get(d) || 0));
+    evalFreq.set(k, Math.max(0, evaluatedTotal - e3(adjusted)));
+  }
+
+  const uniqueTripleKeys = (ev: EvaluatedTeamTriple) => Array.from(new Set(tripleTypeIds(ev)));
+  const selectedQualityEntries = selectedTriples
+    .map((s, idx) => ({ s, idx }))
+    .filter(({ s }) => s.qualityMet && s.qualityRank !== undefined);
+  const selectedQualityTripleKeys = new Set(selectedQualityEntries.map(({ s }) => tripleKey(s.ev)));
+  const selectedKeysList = selectedQualityEntries.map(({ s }) => tripleTypeIds(s.ev));
+  const selectedEvForAudit = selectedQualityEntries[0]?.s.ev;
+  const selectedTripleKeyForAudit = selectedEvForAudit ? tripleKey(selectedEvForAudit) : '';
+  const selectedSetKeyForAudit = selectedEvForAudit
+    ? uniqueTripleKeys(selectedEvForAudit).slice().sort().join('||')
+    : '';
+
+  const qualityFreq = new Map<string, number>();
+  const pairMemberCounts = new Map<string, number>();
+  interface MemberSetAuditInfo {
+    sorted: string[];
+    teams: number;
+    bestScore: number;
+    bestRank: number;
+    hasSelected: boolean;
+    bestEv: EvaluatedTeamTriple;
+  }
+  const memberSetInfo = new Map<string, MemberSetAuditInfo>();
+  let teamsWithDuplicateFieldedMember = 0;
+  let sameSetSpecimenEv: { ev: EvaluatedTeamTriple; rank: number } | undefined;
+  for (let qi = 0; qi < qualityTriples.length; qi++) {
+    const ev = qualityTriples[qi];
+    const keys = uniqueTripleKeys(ev);
+    if (keys.length < 3) teamsWithDuplicateFieldedMember++;
+    for (const k of keys) qualityFreq.set(k, (qualityFreq.get(k) || 0) + 1);
+    const sorted = keys.slice().sort();
+    for (let a = 0; a < sorted.length; a++) {
+      for (let b = a + 1; b < sorted.length; b++) {
+        const pk = `${sorted[a]}||${sorted[b]}`;
+        pairMemberCounts.set(pk, (pairMemberCounts.get(pk) || 0) + 1);
+      }
+    }
+    const sk = sorted.join('||');
+    const tk = tripleKey(ev);
+    const existing = memberSetInfo.get(sk);
+    if (!existing) {
+      memberSetInfo.set(sk, {
+        sorted,
+        teams: 1,
+        bestScore: ev.score,
+        bestRank: qi + 1,
+        hasSelected: selectedQualityTripleKeys.has(tk),
+        bestEv: ev,
+      });
+    } else {
+      existing.teams++;
+      if (selectedQualityTripleKeys.has(tk)) existing.hasSelected = true;
+    }
+    if (!sameSetSpecimenEv && sk === selectedSetKeyForAudit && tk !== selectedTripleKeyForAudit) {
+      sameSetSpecimenEv = { ev, rank: qi + 1 };
+    }
+  }
+  let pairSharedIncidences = 0;
+  for (const c of qualityFreq.values()) pairSharedIncidences += choose2(c);
+  let pairs3 = 0;
+  for (const info of memberSetInfo.values()) {
+    if (info.sorted.length === 3) pairs3 += choose2(info.teams);
+  }
+  let pairPairIncidences = 0;
+  for (const c of pairMemberCounts.values()) pairPairIncidences += choose2(c);
+  const pairs2 = Math.max(0, pairPairIncidences - 3 * pairs3);
+  const pairs1 = Math.max(0, pairSharedIncidences - 2 * pairs2 - 3 * pairs3);
+  const totalPairs = choose2(qualityTriples.length);
+  const pairs0 = Math.max(0, totalPairs - pairs1 - pairs2 - pairs3);
+
+  const conflictDistribution = new Map<number, number>();
+  const conflictsByTeam = selectedQualityEntries.map(() => 0);
+  const blockCounts = new Map<string, number>();
+  let conflictWithAnySelected = 0;
+  let noConflictSelectedByLimit = 0;
+  for (const ev of qualityTriples) {
+    if (selectedQualityTripleKeys.has(tripleKey(ev))) continue;
+    const keys = tripleTypeIds(ev);
+    const conflictIdxs: number[] = [];
+    const sharedSet = new Set<string>();
+    for (let si = 0; si < selectedKeysList.length; si++) {
+      const shared = countSharedRecommendationMembers(keys, selectedKeysList[si]);
+      if (shared > MAX_SHARED_RECOMMENDATION_MEMBERS) {
+        conflictIdxs.push(si);
+        for (const k of keys) if (selectedKeysList[si].includes(k)) sharedSet.add(k);
+      }
+    }
+    if (conflictIdxs.length > 0) {
+      conflictWithAnySelected++;
+      conflictDistribution.set(conflictIdxs.length, (conflictDistribution.get(conflictIdxs.length) || 0) + 1);
+      for (const si of conflictIdxs) conflictsByTeam[si]++;
+      for (const k of sharedSet) blockCounts.set(k, (blockCounts.get(k) || 0) + 1);
+    } else {
+      noConflictSelectedByLimit++;
+    }
+  }
+
+  const selectedMemberFreq = new Map<string, number>();
+  for (const keys of selectedKeysList) {
+    for (const k of new Set(keys)) selectedMemberFreq.set(k, (selectedMemberFreq.get(k) || 0) + 1);
+  }
+  const sortedCountEntries = (map: Map<string, number>) =>
+    Array.from(map.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const freqList = (map: Map<string, number>, total: number) =>
+    sortedCountEntries(map)
+      .slice(0, 15)
+      .map(([k, teams]) => ({
+        member: labelOfKey(k),
+        teams,
+        pct: total > 0 ? Math.round((teams / total) * 1000) / 10 : 0,
+      }));
+
+  let overlapWithTopSelected: {
+    team_n: number;
+    sharing_0: number;
+    sharing_1: number;
+    sharing_2: number;
+    sharing_3: number;
+  } | null = null;
+  if (selectedQualityEntries.length > 0) {
+    const firstKeys = selectedKeysList[0];
+    const firstKey = tripleKey(selectedQualityEntries[0].s.ev);
+    const sharing = [0, 0, 0, 0];
+    for (const ev of qualityTriples) {
+      if (tripleKey(ev) === firstKey) continue;
+      const shared = countSharedRecommendationMembers(tripleTypeIds(ev), firstKeys);
+      sharing[Math.min(3, shared)]++;
+    }
+    overlapWithTopSelected = {
+      team_n: 1,
+      sharing_0: sharing[0],
+      sharing_1: sharing[1],
+      sharing_2: sharing[2],
+      sharing_3: sharing[3],
+    };
+  }
+
+  const strongestRelaxed = qualityTriples.slice(0, 10).map((ev, i) => {
+    const keys = tripleTypeIds(ev);
+    return {
+      quality_rank: i + 1,
+      score: ev.score,
+      coverage_pct: ev.coveragePct,
+      members: keys.map(labelOfKey),
+      already_selected: selectedQualityTripleKeys.has(tripleKey(ev)),
+      shared_with_selected: selectedKeysList.map((sk) => countSharedRecommendationMembers(keys, sk)),
+    };
+  });
+
+  searchDiagnostics.recommendation_audit = {
+    quality_passing_teams: qualityTriples.length,
+    selected_quality_teams: selectedQualityEntries.length,
+    non_selected_quality_teams: qualityTriples.length - selectedQualityEntries.length,
+    conflict_with_any_selected: conflictWithAnySelected,
+    no_conflict_selected_by_limit: noConflictSelectedByLimit,
+    conflict_count_distribution: Array.from(conflictDistribution.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([conflicting_selected_teams, count]) => ({ conflicting_selected_teams, count })),
+    conflicts_by_selected_team: selectedQualityEntries.map(({ s }, si) => ({
+      team_n: si + 1,
+      quality_rank: s.qualityRank as number,
+      members: selectedKeysList[si].map(labelOfKey),
+      rejected_teams: conflictsByTeam[si],
+    })),
+    most_common_blocking_members: sortedCountEntries(blockCounts)
+      .slice(0, 15)
+      .map(([k, rejected_teams]) => ({ member: labelOfKey(k), rejected_teams })),
+    member_frequency_quality: freqList(qualityFreq, qualityTriples.length),
+    member_frequency_all_evaluated: freqList(evalFreq, evaluatedTotal),
+    member_frequency_selected: sortedCountEntries(selectedMemberFreq).map(([k, selected_teams]) => ({
+      member: labelOfKey(k),
+      selected_teams,
+    })),
+    distinct_members_quality: qualityFreq.size,
+    distinct_member_sets_quality: memberSetInfo.size,
+    duplicate_member_sets: qualityTriples.length - memberSetInfo.size,
+    teams_with_duplicate_fielded_member: teamsWithDuplicateFieldedMember,
+    member_set_distribution: Array.from(memberSetInfo.values())
+      .sort((a, b) => b.teams - a.teams || b.bestScore - a.bestScore)
+      .slice(0, 15)
+      .map((x) => ({
+        members: x.sorted.map(labelOfKey),
+        teams: x.teams,
+        best_score: x.bestScore,
+        best_quality_rank: x.bestRank,
+        already_selected: x.hasSelected,
+      })),
+    overlap_with_top_selected: overlapWithTopSelected,
+    pairwise_overlap_all_quality: {
+      pairs_sharing_0: pairs0,
+      pairs_sharing_1: pairs1,
+      pairs_sharing_2: pairs2,
+      pairs_sharing_3: pairs3,
+      total_pairs: totalPairs,
+      average_shared_members: totalPairs > 0 ? Math.round((pairSharedIncidences / totalPairs) * 100) / 100 : 0,
+    },
+    strongest_relaxed: strongestRelaxed,
+  };
+
+  let alternativeBuilds: AlternativeBuild[] = [];
+  let alternativeAvailableDistinctSets = 0;
+
+  // Read-only detailed matchup and role comparison for distinct member sets and specimen-only variants.
+  if (pre && selectedEvForAudit) {
+    const selectedSetKey = selectedSetKeyForAudit;
+    const uniqueSetBest = Array.from(memberSetInfo.entries())
+      .sort((a, b) => a[1].bestRank - b[1].bestRank)
+      .map(([setKey, info]) => ({ ev: info.bestEv, bestRank: info.bestRank, setKey }));
+    const roleOrder = ['lead', 'safe_swap', 'closer'];
+    interface InspectedTripleBase {
+      measured: Omit<
+        TeamCompositionAuditEntry,
+        'kind' | 'quality_rank' | 'new_answers_vs_selected' | 'lost_answers_vs_selected'
+      >;
+      answerRows: TeamAnswerRow[];
+    }
+    const inspectedCache = new Map<string, InspectedTripleBase>();
+
+    const inspectTriple = (ev: EvaluatedTeamTriple, kind: TeamCompositionAuditEntry['kind'], qualityRank?: number) => {
+      const cacheKey = tripleKey(ev);
+      let base = inspectedCache.get(cacheKey);
+      if (!base) {
+        const indices: [number, number, number] = [ev.i, ev.j, ev.k];
+        const triple = indices.map((idx) => pool[idx]);
+        const combatants = indices.map((idx) => topCombatants[idx]);
+        const ov = scorePrecomputedTriplePvPoke(indices, combatants, pre, cap, cupKey);
+        const simCov = scoreTeamBattleCoverage(
+          triple.map((x) => ({
+            m: x.m,
+            targetSid: x.e.sid,
+            targetLvl: x.e.target_level,
+            movePlan: planByUid.get(x.m.uid),
+          })),
+          key,
+          dex,
+          pre.metaPool,
+        );
+        const roleRes = assignTeamRoles(indices, combatants, pre, simCov.memberMetrics);
+        const sortedRoles = roleRes.assignments
+          .slice()
+          .sort((a, b) => roleOrder.indexOf(a.role) - roleOrder.indexOf(b.role));
+        const roleByUid = new Map(roleRes.assignments.map((a) => [a.uid, a]));
+        const uniqueWinsByUid = new Map<string, string[]>();
+        for (const row of ov.answerRows) {
+          const winners = row.members.filter((m) => m.winner === 'member');
+          if (winners.length === 1) {
+            const uid = winners[0].uid;
+            const list = uniqueWinsByUid.get(uid) || [];
+            list.push(row.name);
+            uniqueWinsByUid.set(uid, list);
+          }
+        }
+        const memberRows = indices.map((idx, pos) => {
+          const x = pool[idx];
+          const uid = x.m.uid;
+          const role = roleByUid.get(uid);
+          const metrics = simCov.memberMetrics.get(uid);
+          const roleName = role?.role || 'flex';
+          return {
+            roleRank: roleOrder.indexOf(roleName),
+            pos,
+            member: {
+              name: labelOfKey(memberKeyAt(idx)),
+              shadow: x.m.is_shadow,
+              role: roleName,
+              role_score: role?.score ?? 0,
+              role_reason: role?.role_reason || '',
+              win_0v0: metrics?.win0 ?? 0,
+              win_1v1: metrics?.win1 ?? 0,
+              win_switch: metrics?.winSwitch ?? 0,
+              unique_wins: uniqueWinsByUid.get(uid) || [],
+            },
+          };
+        });
+        memberRows.sort((a, b) => a.roleRank - b.roleRank || a.pos - b.pos);
+        base = {
+          measured: {
+            score: ov.score,
+            coverage_pct: ov.coveragePct,
+            weighted_matchup_quality_pct: ov.weightedMatchupQualityPct,
+            meta_coverage_pct: ov.metaCoveragePct,
+            meta_coverage_answered: ov.metaCoverageAnswered,
+            meta_coverage_total: ov.metaCoverageTotal,
+            meta_coverage_unanswered: ov.metaCoverageUnanswered,
+            meta_coverage_by_answers: { ...ov.metaCoverageByAnswerCount },
+            bulk_pct: ov.bulkPct,
+            safety_score: ov.safetyScore,
+            consistency_score: ov.consistencyScore,
+            battle_win_0v0: simCov.win0v0,
+            battle_win_1v1: simCov.win1v1,
+            battle_win_2v2: simCov.win2v2,
+            shared_weakness_count: ov.sharedWeaknesses.length,
+            shared_weaknesses: ov.sharedWeaknesses.map((sw) => ({ name: sw.name, rank: sw.rank })),
+            role_total: ev.roleTotal,
+            role_order: sortedRoles.map((a) => a.name),
+            members: memberRows.map((row) => row.member),
+            matchup_bands: { ...ov.matchupBands },
+            answer_counts: { ...ov.answerCounts },
+          },
+          answerRows: ov.answerRows,
+        };
+        inspectedCache.set(cacheKey, base);
+      }
+      const measured = base.measured;
+      const entry: TeamCompositionAuditEntry = {
+        kind,
+        quality_rank: qualityRank,
+        score: measured.score,
+        coverage_pct: measured.coverage_pct,
+        weighted_matchup_quality_pct: measured.weighted_matchup_quality_pct,
+        meta_coverage_pct: measured.meta_coverage_pct,
+        meta_coverage_answered: measured.meta_coverage_answered,
+        meta_coverage_total: measured.meta_coverage_total,
+        meta_coverage_unanswered: measured.meta_coverage_unanswered,
+        meta_coverage_by_answers: { ...measured.meta_coverage_by_answers },
+        bulk_pct: measured.bulk_pct,
+        safety_score: measured.safety_score,
+        consistency_score: measured.consistency_score,
+        battle_win_0v0: measured.battle_win_0v0,
+        battle_win_1v1: measured.battle_win_1v1,
+        battle_win_2v2: measured.battle_win_2v2,
+        shared_weakness_count: measured.shared_weakness_count,
+        shared_weaknesses: measured.shared_weaknesses.map((sw) => ({ ...sw })),
+        role_total: measured.role_total,
+        role_order: measured.role_order.slice(),
+        members: measured.members.map((m) => ({ ...m, unique_wins: m.unique_wins.slice() })),
+        matchup_bands: { ...measured.matchup_bands },
+        answer_counts: { ...measured.answer_counts },
+        new_answers_vs_selected: [],
+        lost_answers_vs_selected: [],
+      };
+      return { entry, answerRows: base.answerRows };
+    };
+
+    const baseline = inspectTriple(selectedEvForAudit, 'selected', selectedQualityEntries[0].s.qualityRank);
+    const baselineAnswers = new Map(baseline.answerRows.map((r) => [r.sid, r.answers]));
+    const addComparison = (entry: TeamCompositionAuditEntry, rows: TeamAnswerRow[]) => {
+      entry.new_answers_vs_selected = rows
+        .filter((r) => r.answers >= 1 && (baselineAnswers.get(r.sid) || 0) === 0)
+        .map((r) => ({ name: r.name, rank: r.rank }));
+      entry.lost_answers_vs_selected = rows
+        .filter((r) => r.answers === 0 && (baselineAnswers.get(r.sid) || 0) >= 1)
+        .map((r) => ({ name: r.name, rank: r.rank }));
+      return entry;
+    };
+    const alternatives: TeamCompositionAuditEntry[] = [];
+    for (const item of uniqueSetBest) {
+      if (item.setKey === selectedSetKey) continue;
+      if (alternatives.length >= MAX_ALTERNATIVE_BUILDS) break;
+      const inspected = inspectTriple(item.ev, 'different_set', item.bestRank);
+      alternatives.push(addComparison(inspected.entry, inspected.answerRows));
+    }
+    let sameSetSpecimen: TeamCompositionAuditEntry | undefined;
+    if (sameSetSpecimenEv) {
+      const inspected = inspectTriple(sameSetSpecimenEv.ev, 'same_set_specimen', sameSetSpecimenEv.rank);
+      sameSetSpecimen = addComparison(inspected.entry, inspected.answerRows);
+    }
+    searchDiagnostics.recommendation_audit.composition_comparison = {
+      selected: baseline.entry,
+      alternatives,
+      same_set_specimen_example: sameSetSpecimen,
+    };
+
+    // Separate Alternative Builds. This is read-only and does not affect primary selection or ranking.
+    interface PrimaryAlternativeInfo {
+      n: number;
+      rawScore: number;
+      shields: [number, number, number];
+      keys: string[];
+      keySet: Set<string>;
+      answerRows: TeamAnswerRow[];
+      roleTotal?: number;
+      roleEntries: { name: string; role: string; role_score: number }[];
+    }
+    const primaryInfos: PrimaryAlternativeInfo[] = teams.map((team) => {
+      const keys = Array.from(
+        new Set(team.members.map((m) => `${m.name}|${m.shadow ? 'shadow' : 'normal'}`)),
+      );
+      const keySet = new Set(keys);
+      const matchesBaseline = selectedSetKeyForAudit === keys.slice().sort().join('||');
+      return {
+        n: team.n,
+        rawScore: team.cohesion?.raw_score ?? team.raw_score ?? team.score,
+        shields: [
+          team.cohesion?.battle_win_0v0 ?? 0,
+          team.cohesion?.battle_win_1v1 ?? 0,
+          team.cohesion?.battle_win_2v2 ?? 0,
+        ],
+        keys,
+        keySet,
+        answerRows: team.cohesion?.answer_rows || [],
+        roleTotal: matchesBaseline ? baseline.entry.role_total : undefined,
+        roleEntries: matchesBaseline
+          ? baseline.entry.members.map((m) => ({ name: m.name, role: m.role, role_score: m.role_score }))
+          : [],
+      };
+    });
+    const primarySetKeys = new Set(primaryInfos.map((p) => p.keys.slice().sort().join('||')));
+    interface ConflictingSetCandidate {
+      info: MemberSetAuditInfo;
+      bestRank: number;
+      primary: PrimaryAlternativeInfo;
+      sharedKeys: string[];
+      changedKeys: string[];
+      replacedKeys: string[];
+    }
+    const conflictingCandidates: ConflictingSetCandidate[] = [];
+    for (const [setKey, info] of memberSetInfo) {
+      if (info.sorted.length !== 3 || primarySetKeys.has(setKey)) continue;
+      let matchedPrimary: PrimaryAlternativeInfo | undefined;
+      let sharedKeys: string[] = [];
+      for (const primary of primaryInfos) {
+        const shared = info.sorted.filter((k) => primary.keySet.has(k));
+        if (shared.length > MAX_SHARED_RECOMMENDATION_MEMBERS && shared.length <= 2) {
+          matchedPrimary = primary;
+          sharedKeys = shared;
+          break;
+        }
+      }
+      if (!matchedPrimary) continue;
+      const candidateKeySet = new Set(info.sorted);
+      conflictingCandidates.push({
+        info,
+        bestRank: info.bestRank,
+        primary: matchedPrimary,
+        sharedKeys,
+        changedKeys: info.sorted.filter((k) => !matchedPrimary!.keySet.has(k)),
+        replacedKeys: matchedPrimary.keys.filter((k) => !candidateKeySet.has(k)),
+      });
+    }
+    conflictingCandidates.sort((a, b) => a.bestRank - b.bestRank);
+    alternativeAvailableDistinctSets = conflictingCandidates.length;
+
+    const altDrafts: {
+      build: AlternativeBuild;
+      closerNote?: { name: string; score: number; primaryName: string; primaryScore: number };
+    }[] = [];
+    for (const cand of conflictingCandidates.slice(0, MAX_ALTERNATIVE_BUILDS)) {
+      const inspected = inspectTriple(cand.info.bestEv, 'different_set', cand.bestRank);
+      const entry = inspected.entry;
+      const primaryAnswerMap = new Map(cand.primary.answerRows.map((r) => [r.sid, r.answers]));
+      const newAnswers = inspected.answerRows
+        .filter((r) => r.answers >= 1 && (primaryAnswerMap.get(r.sid) || 0) === 0)
+        .map((r) => ({ name: r.name, rank: r.rank }));
+      const lostAnswers = inspected.answerRows
+        .filter((r) => r.answers === 0 && (primaryAnswerMap.get(r.sid) || 0) >= 1)
+        .map((r) => ({ name: r.name, rank: r.rank }));
+      const memberLookup = new Map<string, (typeof pool)[number]>();
+      for (const idx of [cand.info.bestEv.i, cand.info.bestEv.j, cand.info.bestEv.k]) {
+        memberLookup.set(labelOfKey(memberKeyAt(idx)), pool[idx]);
+      }
+      const members: AlternativeBuildMember[] = entry.members.map((m) => {
+        const x = memberLookup.get(m.name);
+        return {
+          id: x?.m.uid || '',
+          name: m.name,
+          shadow: m.shadow,
+          cp: x?.m.cp ?? 0,
+          iv: x ? ivStr(x.m) : '',
+          level: x?.e.target_level ?? null,
+          role: m.role,
+          role_score: m.role_score,
+          role_reason: m.role_reason,
+          win_0v0: m.win_0v0,
+          win_1v1: m.win_1v1,
+          win_switch: m.win_switch,
+          unique_wins: m.unique_wins.slice(),
+          recommended_moveset: x ? planByUid.get(x.m.uid)?.moveset || '' : '',
+        };
+      });
+      const build: AlternativeBuild = {
+        n: 0,
+        primary_team_n: cand.primary.n,
+        quality_rank: cand.bestRank,
+        score: entry.score,
+        primary_score: cand.primary.rawScore,
+        score_difference: Math.round((entry.score - cand.primary.rawScore) * 10) / 10,
+        members,
+        shared_members: cand.sharedKeys.map(labelOfKey),
+        changed_members: cand.changedKeys.map(labelOfKey),
+        replaced_members: cand.replacedKeys.map(labelOfKey),
+        uncovered_meta_threats: entry.shared_weaknesses.map((sw) => ({ ...sw })),
+        new_answers: newAnswers,
+        lost_answers: lostAnswers,
+        weighted_matchup_quality_pct: entry.weighted_matchup_quality_pct,
+        meta_coverage_pct: entry.meta_coverage_pct,
+        meta_coverage_answered: entry.meta_coverage_answered,
+        meta_coverage_total: entry.meta_coverage_total,
+        meta_coverage_unanswered: entry.meta_coverage_unanswered,
+        battle_win_0v0: entry.battle_win_0v0,
+        battle_win_1v1: entry.battle_win_1v1,
+        battle_win_2v2: entry.battle_win_2v2,
+        role_total: entry.role_total,
+        role_order: entry.role_order.slice(),
+        highlights: [],
+        shared_weakness_count: entry.shared_weakness_count,
+        shared_weaknesses: entry.shared_weaknesses.map((sw) => ({ ...sw })),
+        matchup_bands: { ...entry.matchup_bands },
+        answer_counts: { ...entry.answer_counts },
+      };
+      if (newAnswers.length > 0 && lostAnswers.length === 0) {
+        build.highlights.push(
+          `Covers ${newAnswers.map((x) => x.name).join(', ')} without losing an existing answer`,
+        );
+      } else if (newAnswers.length > 0) {
+        build.highlights.push(`Adds ${newAnswers.map((x) => x.name).join(', ')} answer`);
+      }
+      if (lostAnswers.length > 0) {
+        build.highlights.push(
+          `Warning: loses ${lostAnswers.map((x) => x.name).join(', ')} answer${lostAnswers.length === 1 ? '' : 's'}`,
+        );
+      }
+      let closerNote: { name: string; score: number; primaryName: string; primaryScore: number } | undefined;
+      const altCloser = members.find((m) => m.role === 'closer');
+      const primaryCloser = cand.primary.roleEntries.find((m) => m.role === 'closer');
+      if (altCloser && primaryCloser && altCloser.role_score > primaryCloser.role_score) {
+        closerNote = {
+          name: altCloser.name,
+          score: altCloser.role_score,
+          primaryName: primaryCloser.name,
+          primaryScore: primaryCloser.role_score,
+        };
+      }
+      altDrafts.push({ build, closerNote });
+    }
+
+    const coverageTier = (b: AlternativeBuild) =>
+      b.lost_answers.length > 0 ? 0 : b.new_answers.length > 0 ? 2 : 1;
+    const compareShieldDesc = (a: AlternativeBuild, b: AlternativeBuild) =>
+      b.battle_win_2v2 - a.battle_win_2v2 ||
+      b.battle_win_1v1 - a.battle_win_1v1 ||
+      b.battle_win_0v0 - a.battle_win_0v0;
+    altDrafts.sort(
+      (a, b) =>
+        coverageTier(b.build) - coverageTier(a.build) ||
+        b.build.weighted_matchup_quality_pct - a.build.weighted_matchup_quality_pct ||
+        compareShieldDesc(a.build, b.build) ||
+        b.build.role_total - a.build.role_total ||
+        b.build.score - a.build.score ||
+        a.build.quality_rank - b.build.quality_rank ||
+        a.build.changed_members.join(',').localeCompare(b.build.changed_members.join(',')),
+    );
+    if (altDrafts.length > 0) {
+      altDrafts.forEach((draft, i) => {
+        draft.build.n = i + 1;
+      });
+      const maxWmq = Math.max(...altDrafts.map((d) => d.build.weighted_matchup_quality_pct));
+      const bestShield = altDrafts
+        .map((d) => d.build)
+        .slice()
+        .sort((a, b) => compareShieldDesc(a, b))[0];
+      const maxRole = Math.max(...altDrafts.map((d) => d.build.role_total));
+      const closerDrafts = altDrafts.filter((d) => d.closerNote);
+      const maxCloser = closerDrafts.length
+        ? Math.max(...closerDrafts.map((d) => d.closerNote!.score))
+        : undefined;
+      for (const draft of altDrafts) {
+        const b = draft.build;
+        if (b.weighted_matchup_quality_pct === maxWmq) {
+          b.highlights.push(`Highest weighted matchup quality among alternatives (${b.weighted_matchup_quality_pct}%)`);
+        }
+        if (compareShieldDesc(b, bestShield) === 0) {
+          b.highlights.push(
+            `Best shield performance among alternatives (${b.battle_win_0v0}/${b.battle_win_1v1}/${b.battle_win_2v2}%)`,
+          );
+        }
+        if (b.role_total === maxRole) {
+          b.highlights.push(`Best role fit among alternatives (role total ${b.role_total})`);
+        }
+        if (draft.closerNote && draft.closerNote.score === maxCloser) {
+          b.highlights.push(
+            `Stronger closer than primary (${draft.closerNote.name} ${draft.closerNote.score} vs ${draft.closerNote.primaryName} ${draft.closerNote.primaryScore})`,
+          );
+        }
+      }
+      alternativeBuilds = altDrafts.map((d) => d.build);
+    }
+  }
+
+  searchDiagnostics.alternative_builds_available_distinct_sets = alternativeAvailableDistinctSets;
+  searchDiagnostics.alternative_builds_displayed = alternativeBuilds.length;
+  searchDiagnostics.alternative_builds_limit = MAX_ALTERNATIVE_BUILDS;
+  funnel.push({
+    stage: 'alternative_builds_available_distinct_sets',
+    count: alternativeAvailableDistinctSets,
+    note: 'read-only conflicting quality-passing fielded sets after deduplication; not primary recommendations',
+  });
+  funnel.push({
+    stage: 'alternative_builds_displayed',
+    count: alternativeBuilds.length,
+    note: `separate from ${teams.length} primary recommendation${teams.length === 1 ? '' : 's'}; cap ${MAX_ALTERNATIVE_BUILDS}`,
+  });
+  displayParts.push(
+    `Alternative builds are separate from primary recommendations: ${alternativeBuilds.length} shown from ${alternativeAvailableDistinctSets} conflicting distinct fielded set${alternativeAvailableDistinctSets === 1 ? '' : 's'}; they do not affect primary selection or ranking.`,
+  );
+  searchDiagnostics.display_note = displayParts.join(' ');
+
   return {
     league: leagueLabel,
     cap,
     teams,
+    alternative_builds: alternativeBuilds,
     threats: (dex.threats.get(key) || []).slice(0, 20).map(([sid, rank]) => ({
       species: spName(dex, sid, sid),
       rank,
@@ -4106,6 +4894,7 @@ export function computeGradeAndDetails(
         candidate_diagnostics: blk.candidate_diagnostics,
         search_diagnostics: blk.search_diagnostics,
         teams: blk.teams,
+        alternative_builds: blk.alternative_builds,
         builds: rel.slice(0, 20).map((b) => ({
           id: b.id,
           species: b.species,
@@ -4135,6 +4924,7 @@ export function computeGradeAndDetails(
       candidate_diagnostics: blk.candidate_diagnostics,
       search_diagnostics: blk.search_diagnostics,
       teams: blk.teams,
+      alternative_builds: blk.alternative_builds,
       builds: reportMons
         .filter((r) => {
           if (r.verdict !== 'BUILD_PVP') return false;

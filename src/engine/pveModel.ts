@@ -1444,6 +1444,14 @@ export class Dex {
     const sp = this.byId.get(sid);
     if (!sp || sp.released === false) return false;
 
+    // A Mega/Primal form is never allowed in a cup that disallows Mega Evolution.
+    if (
+      !cupSpec.mega_allowed &&
+      (sid.includes('_mega') || sid.endsWith('_primal'))
+    ) {
+      return false;
+    }
+
     // Data-driven cup rules. Missing data (color, Hisui dex, Catch season window) is never guessed:
     // the cup returns no eligible species until the missing data is supplied.
     const openGlTop = (this.pvpRows.get(1500) || []).map((x) => x[0]);

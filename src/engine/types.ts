@@ -1052,6 +1052,16 @@ export interface CandidatePoolDiagnostic {
   qualified_count: number;
   pool_size: number;
   entries: CandidateDiagnosticEntry[];
+  /** Count of every inventory entry by exclusion stage. */
+  excluded_by_stage?: Record<string, number>;
+  /** Every out-of-play entry counted by its deliberate verdict. */
+  excluded_by_verdict?: Record<string, number>;
+  /** Cup-eligible specimens not in the pool, split by stage and by out-of-play verdict. */
+  cup_eligible_excluded?: {
+    total: number;
+    by_stage: Record<string, number>;
+    by_verdict: Record<string, number>;
+  };
 }
 
 export interface TeamSearchDiagnostics {
@@ -1061,10 +1071,222 @@ export interface TeamSearchDiagnostics {
   combinations_skipped: number;
   skipped_reasons: { reason: string; count: number }[];
   role_arrangements_evaluated: number;
+  /** Evaluated triples that pass / fail the recommendation quality threshold. */
+  combinations_quality_passed?: number;
+  combinations_quality_failed?: number;
+  /** Diagnostic top lists kept by the fast search. They are not used as a recommendation shortlist. */
+  top_performance_retained?: number;
+  top_quality_retained?: number;
+  /** Every quality-passing team across the full evaluated search, retained for recommendation selection. */
+  quality_candidates_retained_for_selection?: number;
+  /** Teams actually given detailed scoring (the selected recommendations). */
+  detailed_candidates_scored?: number;
+  /** Legacy name; now equals detailed_candidates_scored. */
+  detail_candidates_evaluated?: number;
+  detail_candidates_quality_passed?: number;
+  detail_candidates_quality_failed?: number;
+  /** Outcome counts for quality candidates not selected. */
+  rejected_by_quality_threshold?: number;
+  rejected_by_diversity?: number;
+  rejected_by_cost?: number;
+  rejected_by_moves?: number;
+  rejected_by_other?: number;
+  /** Exact reasons for every other rejection rule. */
+  rejected_by_other_rules?: { reason: string; count: number }[];
+  selected_recommendations?: number;
+  recommendation_limit?: number;
+  recommendation_limit_filled?: boolean;
+  unoccupied_recommendation_slots?: number;
+  candidates_remaining_that_could_fill?: number;
+  max_shared_recommendation_members?: number;
+  recommendation_categories?: { tag: string; count: number }[];
+  /** 1-based score rank in the full sorted quality-passing candidate set for each selected team. */
+  selected_quality_ranks?: number[];
+  /** Quality threshold failure causes over all evaluated combinations. */
+  combinations_failed_coverage?: number;
+  combinations_failed_score?: number;
+  combinations_failed_both?: number;
+  /** Score distribution bands over all evaluated combinations and quality-passing teams. */
+  score_bands?: { band: string; count: number }[];
+  quality_score_bands?: { band: string; count: number }[];
+  /** Read-only audit of diversity, overlap and relaxed-rule candidates. */
+  recommendation_audit?: RecommendationAudit;
+  /** Read-only Alternative Builds summary. Alternatives are separate from primary recommendations. */
+  alternative_builds_available_distinct_sets?: number;
+  alternative_builds_displayed?: number;
+  alternative_builds_limit?: number;
+  /** Exact surviving count at each stage of the search and selection funnel. */
+  funnel?: { stage: string; count: number; note?: string }[];
+  display_note?: string;
   best_performance_score?: number;
   /** Legacy alias for best_performance_weighted_matchup_quality_pct. */
   best_performance_coverage_pct?: number;
   best_performance_weighted_matchup_quality_pct?: number;
+}
+
+export interface TeamCompositionMemberAudit {
+  name: string;
+  shadow: boolean;
+  role: string;
+  role_score: number;
+  role_reason: string;
+  win_0v0: number;
+  win_1v1: number;
+  win_switch: number;
+  unique_wins: string[];
+}
+
+export interface TeamCompositionAuditEntry {
+  kind: 'selected' | 'same_set_specimen' | 'different_set';
+  quality_rank?: number;
+  score: number;
+  coverage_pct: number;
+  weighted_matchup_quality_pct: number;
+  meta_coverage_pct: number;
+  meta_coverage_answered: number;
+  meta_coverage_total: number;
+  meta_coverage_unanswered: number;
+  meta_coverage_by_answers: { one: number; two: number; three: number };
+  bulk_pct: number;
+  safety_score: number;
+  consistency_score: number;
+  battle_win_0v0: number;
+  battle_win_1v1: number;
+  battle_win_2v2: number;
+  shared_weakness_count: number;
+  shared_weaknesses: { name: string; rank: number }[];
+  role_total: number;
+  role_order: string[];
+  members: TeamCompositionMemberAudit[];
+  matchup_bands: Record<string, number>;
+  answer_counts: {
+    excellent: number;
+    good: number;
+    fragile: number;
+    uncovered: number;
+    tie_matchups: number;
+    tie_rows: number;
+  };
+  new_answers_vs_selected: { name: string; rank: number }[];
+  lost_answers_vs_selected: { name: string; rank: number }[];
+}
+
+export interface RecommendationAudit {
+  quality_passing_teams: number;
+  selected_quality_teams: number;
+  non_selected_quality_teams: number;
+  /** Non-selected quality teams that share 2+ members with at least one selected team. */
+  conflict_with_any_selected: number;
+  /** Non-selected quality teams that pass diversity against the final selected set but were not shown. */
+  no_conflict_selected_by_limit: number;
+  conflict_count_distribution: { conflicting_selected_teams: number; count: number }[];
+  conflicts_by_selected_team: {
+    team_n: number;
+    quality_rank: number;
+    members: string[];
+    rejected_teams: number;
+  }[];
+  most_common_blocking_members: { member: string; rejected_teams: number }[];
+  member_frequency_quality: { member: string; teams: number; pct: number }[];
+  member_frequency_all_evaluated: { member: string; teams: number; pct: number }[];
+  member_frequency_selected: { member: string; selected_teams: number }[];
+  distinct_members_quality: number;
+  distinct_member_sets_quality: number;
+  duplicate_member_sets: number;
+  /** Quality teams whose three specimens include the same fielded member twice. */
+  teams_with_duplicate_fielded_member: number;
+  /** Quality teams grouped by their unique fielded member set (top 15 by team count). */
+  member_set_distribution: {
+    members: string[];
+    teams: number;
+    best_score: number;
+    best_quality_rank: number;
+    already_selected: boolean;
+  }[];
+  overlap_with_top_selected: {
+    team_n: number;
+    sharing_0: number;
+    sharing_1: number;
+    sharing_2: number;
+    sharing_3: number;
+  } | null;
+  pairwise_overlap_all_quality: {
+    pairs_sharing_0: number;
+    pairs_sharing_1: number;
+    pairs_sharing_2: number;
+    pairs_sharing_3: number;
+    total_pairs: number;
+    average_shared_members: number;
+  };
+  strongest_relaxed: {
+    quality_rank: number;
+    score: number;
+    coverage_pct: number;
+    members: string[];
+    already_selected: boolean;
+    shared_with_selected: number[];
+  }[];
+  /** Read-only detailed comparison of the selected set, different member sets, and a same-set specimen. */
+  composition_comparison?: {
+    selected: TeamCompositionAuditEntry;
+    alternatives: TeamCompositionAuditEntry[];
+    same_set_specimen_example?: TeamCompositionAuditEntry;
+  };
+}
+
+export interface AlternativeBuildMember {
+  id: string;
+  name: string;
+  shadow: boolean;
+  cp: number;
+  iv: string;
+  level: number | null;
+  role: string;
+  role_score: number;
+  role_reason: string;
+  win_0v0: number;
+  win_1v1: number;
+  win_switch: number;
+  unique_wins: string[];
+  recommended_moveset: string;
+}
+
+export interface AlternativeBuild {
+  n: number;
+  primary_team_n: number;
+  quality_rank: number;
+  score: number;
+  primary_score: number;
+  score_difference: number;
+  members: AlternativeBuildMember[];
+  shared_members: string[];
+  changed_members: string[];
+  replaced_members: string[];
+  uncovered_meta_threats: { name: string; rank: number }[];
+  new_answers: { name: string; rank: number }[];
+  lost_answers: { name: string; rank: number }[];
+  weighted_matchup_quality_pct: number;
+  meta_coverage_pct: number;
+  meta_coverage_answered: number;
+  meta_coverage_total: number;
+  meta_coverage_unanswered: number;
+  battle_win_0v0: number;
+  battle_win_1v1: number;
+  battle_win_2v2: number;
+  role_total: number;
+  role_order: string[];
+  highlights: string[];
+  shared_weakness_count: number;
+  shared_weaknesses: { name: string; rank: number }[];
+  matchup_bands: Record<string, number>;
+  answer_counts: {
+    excellent: number;
+    good: number;
+    fragile: number;
+    uncovered: number;
+    tie_matchups: number;
+    tie_rows: number;
+  };
 }
 
 export interface LeagueTeamsBlock {
@@ -1089,6 +1311,8 @@ export interface LeagueTeamsBlock {
   meta_weight_actual_usage?: boolean;
   meta_pool_size?: number;
   recommendation_notes?: string[];
+  /** Read-only alternatives, separate from the primary recommendations and their count. */
+  alternative_builds?: AlternativeBuild[];
   candidate_diagnostics?: CandidatePoolDiagnostic;
   search_diagnostics?: TeamSearchDiagnostics;
 }
@@ -2252,6 +2476,7 @@ export interface ReportJson {
         cap: number;
         is_cup: boolean;
         teams: LeagueTeamsBlock['teams'];
+        alternative_builds?: AlternativeBuild[];
         distinct_teams: number;
         team_score_pct: number;
         best_grade: string;
