@@ -902,6 +902,20 @@ export const PvpTab: React.FC<BattleTabProps> = ({ report, onInspectId, onNotify
     onNotify?.(ok ? `Copied ${name} search` : 'Copy failed');
   };
 
+  const roleText = (role?: string) =>
+    role === 'safe_swap' ? 'safe switch' : role === 'lead' ? 'lead' : role === 'closer' ? 'closer' : role || 'role';
+  const tagText: Record<string, string> = {
+    best_overall: 'Best overall',
+    best_balanced: 'Best balanced',
+    best_abb: 'Best ABB',
+    best_anti_meta: 'Best anti-meta',
+    best_affordable: 'Best affordable',
+    cheapest_ready_below_threshold: 'Cheapest READY team – below recommended quality threshold',
+    top_performance_below_threshold: 'Highest performance – below recommended quality threshold',
+    alternative_below_threshold: 'Alternative – below recommended quality threshold',
+    lowest_cost_below_threshold: 'Lowest build cost – below recommended quality threshold',
+    alternative: 'Alternative',
+  };
   const roleBadge = (role?: 'lead' | 'safe_swap' | 'closer', sw?: number) => {
     if (!role) return null;
     const meta =
@@ -925,7 +939,7 @@ export const PvpTab: React.FC<BattleTabProps> = ({ report, onInspectId, onNotify
             PvP Leagues, Battle Matrix &amp; Saved Party Audit
           </h1>
           <p className="mt-0.5 text-sm text-slate-600 dark:text-slate-400">
-            Teams scored by PvPoke Battle Matrix (0v0 / 1v1 / 2v2 shields), Lead/Swap/Closer roles, GBL Elo, and saved Battle Parties.
+            Teams scored by PvPoke rankings and isolated 1v1 matchups. Weighted Matchup Quality measures win-margin quality. Meta Coverage counts opponents where at least one member wins. 0v0 / 1v1 / 2v2 results are individual 1v1 simulations, not complete 3v3 battles.
           </p>
         </div>
 
@@ -1032,96 +1046,388 @@ export const PvpTab: React.FC<BattleTabProps> = ({ report, onInspectId, onNotify
 
       {subTab === 'teams' && lg && (
         <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+          {(lg.meta_pool_size || (lg.recommendation_notes && lg.recommendation_notes.length > 0)) && (
+            <div className="col-span-full rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-300">
+              {lg.meta_pool_size ? (
+                <div>
+                  Meta pool: {lg.meta_pool_size} unique base-species opponents used for Weighted Matchup Quality, Meta Coverage,
+                  answer counts, matchup bands, 0v0/1v1/2v2 individual 1v1 results, and role performance. Full 3v3 battles are not simulated.
+                </div>
+              ) : null}
+              {(lg.recommendation_notes || []).map((note, i) => (
+                <div key={i} className="mt-1">
+                  {note}
+                </div>
+              ))}
+            </div>
+          )}
+          {lg.candidate_diagnostics && (
+            <details className="col-span-full rounded-xl border border-slate-200/80 bg-white p-3 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-[#0F1B28] dark:text-slate-300">
+              <summary className="cursor-pointer font-semibold text-slate-800 dark:text-slate-100">
+                Full eligible pool diagnostic: {lg.candidate_diagnostics.inventory_total} in inventory ·{' '}
+                {lg.candidate_diagnostics.cup_eligible_count} cup-eligible · {lg.candidate_diagnostics.pool_size} in full eligible pool
+                {lg.search_diagnostics && (
+                  <>
+                    {' '}
+                    · {lg.search_diagnostics.combinations_considered} combinations considered ·{' '}
+                    {lg.search_diagnostics.combinations_evaluated} evaluated · {lg.search_diagnostics.combinations_skipped} skipped ·{' '}
+                    {lg.search_diagnostics.role_arrangements_evaluated} role arrangements evaluated
+                  </>
+                )}
+              </summary>
+              {lg.search_diagnostics && (
+                <div className="mt-2 rounded border border-slate-200 bg-slate-50/70 p-2 text-[10px] text-slate-600 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-300">
+                  <div className="font-semibold">
+                    Exhaustive team search: {lg.search_diagnostics.eligible_specimens} eligible Pokémon ·{' '}
+                    {lg.search_diagnostics.combinations_considered} combinations considered ·{' '}
+                    {lg.search_diagnostics.combinations_evaluated} combinations evaluated ·{' '}
+                    {lg.search_diagnostics.combinations_skipped} combinations skipped ·{' '}
+                    {lg.search_diagnostics.role_arrangements_evaluated} role arrangements evaluated
+                  </div>
+                  {(lg.search_diagnostics.skipped_reasons || []).map((r: any, i: number) => (
+                    <div key={i}>
+                      Skipped {r.count}: {r.reason}
+                    </div>
+                  ))}
+                  <div>
+                    Every eligible specimen enters the search. IV rank and species rank do not remove a Pokémon. No viable combination is pruned.
+                  </div>
+                </div>
+              )}
+              <div className="mt-2 text-[10px] text-slate-500">
+                This list covers every Pokémon in the export. “Candidate pool” means the full eligible pool. Every eligible Pokémon is used in team
+                combinations when at least 3 eligible Pokémon exist.
+              </div>
+              <div className="mt-2 max-h-96 overflow-auto rounded border border-slate-200 dark:border-slate-800">
+                <table className="w-full min-w-[720px] border-collapse text-left">
+                  <thead className="sticky top-0 bg-slate-50 text-[10px] dark:bg-slate-900">
+                    <tr>
+                      <th className="px-2 py-1">Pokémon</th>
+                      <th className="px-2 py-1">CP / IV</th>
+                      <th className="px-2 py-1">Cup eligible</th>
+                      <th className="px-2 py-1">Candidate pool</th>
+                      <th className="px-2 py-1">Ranks</th>
+                      <th className="px-2 py-1">Exact reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[...lg.candidate_diagnostics.entries]
+                      .sort((a: any, b: any) => {
+                        if (a.in_candidate_pool !== b.in_candidate_pool) return a.in_candidate_pool ? -1 : 1;
+                        if (a.in_candidate_pool && b.in_candidate_pool) return (a.pool_rank ?? 999) - (b.pool_rank ?? 999);
+                        if (a.cup_eligible !== b.cup_eligible) return a.cup_eligible ? -1 : 1;
+                        return a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+                      })
+                      .map((e: any) => (
+                        <tr key={e.id} className="border-t border-slate-100 align-top dark:border-slate-800">
+                          <td className="px-2 py-1 font-medium text-slate-800 dark:text-slate-100">
+                            {e.name}
+                            {e.shadow ? ' (Shadow)' : ''}
+                          </td>
+                          <td className="px-2 py-1 font-mono whitespace-nowrap">
+                            {e.cp} · {e.iv}
+                          </td>
+                          <td className="px-2 py-1 whitespace-nowrap">{e.cup_eligible ? 'Yes' : 'No'}</td>
+                          <td className="px-2 py-1 whitespace-nowrap">
+                            {e.in_candidate_pool ? `Yes · #${e.pool_rank}` : 'No'}
+                            {e.in_candidate_pool && !e.in_team_evaluation ? ' · not evaluated' : ''}
+                          </td>
+                          <td className="px-2 py-1 font-mono whitespace-nowrap">
+                            {e.species_rank !== undefined ? `SP #${e.species_rank}` : '—'} ·{' '}
+                            {e.iv_rank !== undefined ? `IV #${e.iv_rank}` : '—'}
+                          </td>
+                          <td className="px-2 py-1">
+                            <span className="font-mono text-[10px] text-slate-400">[{e.exclusion_stage}]</span> {e.reason}
+                            {!e.cup_eligible && e.cup_rule_reason ? ` (${e.cup_rule_reason})` : ''}
+                          </td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          )}
           {lg.teams.map((tm) => {
             const c = tm.cohesion;
+            const tags = c?.recommendation_tags || tm.recommendation_tags || [];
+            const tagLabel = (tag: string) => {
+              if (tagText[tag]) return tagText[tag];
+              const m = tag.match(/^cheapest_(.+)_below_threshold$/);
+              if (m) return `Cheapest ${m[1].toUpperCase()} team – below recommended quality threshold`;
+              return tag;
+            };
+            const cost = c?.team_cost;
+            const counts = c?.answer_counts;
+            const archetypeReasons = c?.archetype_reasons || [];
+            const whyLines = (c?.why_it_works || []).filter((line) => !archetypeReasons.includes(line));
+            const sharedNames = new Set((c?.shared_weaknesses || []).map((sw) => sw.name));
+            const extraMainThreats = (c?.main_threats || []).filter((name) => !sharedNames.has(name));
+            const rawScore = c?.raw_score ?? tm.raw_score ?? tm.score;
+            const diversityPenalty = c?.diversity_penalty ?? tm.diversity_penalty ?? 0;
+            const wmqPct = c?.weighted_matchup_quality_pct ?? c?.coverage_pct ?? 0;
+            const wmqGrade = c?.weighted_matchup_quality_grade ?? c?.pvpoke_grades?.weighted_matchup_quality ?? c?.pvpoke_grades?.coverage ?? 'F';
+            const metaPct = c?.meta_coverage_pct ?? 0;
+            const metaWeightedPct = c?.meta_coverage_weighted_pct ?? 0;
+            const metaAnswered = c?.meta_coverage_answered ?? 0;
+            const metaTotal = c?.meta_coverage_total ?? c?.answer_rows?.length ?? 0;
+            const metaUnanswered = c?.meta_coverage_unanswered ?? Math.max(0, metaTotal - metaAnswered);
             return (
               <div
                 key={tm.n}
                 className="rounded-xl border border-slate-200/80 bg-white p-5 dark:border-slate-800/90 dark:bg-[#0F1B28]"
               >
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex items-start justify-between gap-2">
                   <div>
                     <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
                       Team {tm.n}
                     </h2>
+                    {tags.length > 0 && (
+                      <div className="mt-1 flex flex-wrap gap-1">
+                        {tags.map((tag) => (
+                          <span
+                            key={tag}
+                            className="rounded bg-teal-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-teal-700 dark:text-teal-300"
+                          >
+                            {tagLabel(tag)}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     {c?.archetype && (
-                      <div className="text-[11px] font-medium text-slate-500">{c.archetype}</div>
+                      <div className="mt-1 text-[11px] font-medium text-slate-500">{c.archetype}</div>
                     )}
                   </div>
                   {c && (
-                    <span className="shrink-0 font-mono text-xs font-bold text-teal-700 dark:text-teal-300">
-                      Grade {c.grade}
-                      {c.threat_score !== undefined ? ` · Threat ${c.threat_score}` : ` · ${c.coverage_known_pct}% cov`}
+                    <span className="shrink-0 text-right font-mono text-xs font-bold text-teal-700 dark:text-teal-300">
+                      Final {tm.score} pts · Grade {c.grade}
+                      <div className="text-[10px] font-normal text-slate-500">
+                        Raw {rawScore} · Diversity penalty −{diversityPenalty}
+                      </div>
+                      <div className="text-[10px] font-normal text-slate-500">
+                        {c.threat_score !== undefined ? `Threat ${c.threat_score}` : `${wmqPct}% Weighted Matchup Quality`}
+                      </div>
                     </span>
                   )}
                 </div>
 
+                {(c?.quality_threshold_met === false || tags.includes('cheapest_ready_below_threshold')) && (
+                  <div className="mt-2 rounded-lg border border-rose-300 bg-rose-50 p-2 text-[11px] font-semibold text-rose-700 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300">
+                    Below recommended quality threshold · Weighted Matchup Quality grade {wmqGrade} ({wmqPct}%)
+                    <div className="mt-0.5 font-normal">
+                      Grade F means low weighted win-margin quality. It does not mean the team has poor conventional coverage. See Meta Coverage for the number of opponents with a winning answer.
+                    </div>
+                    <div className="mt-0.5 font-normal">
+                      Shared weaknesses (all 3 members lose):{' '}
+                      {c?.shared_weaknesses && c.shared_weaknesses.length > 0
+                        ? c.shared_weaknesses.slice(0, 4).map((sw) => sw.name).join(', ')
+                        : 'none'}
+                    </div>
+                  </div>
+                )}
+
+                {c?.elite_tm_required && c.elite_tm_moves && c.elite_tm_moves.length > 0 && (
+                  <div className="mt-2 rounded-lg border border-rose-300 bg-rose-50 p-2 text-[11px] font-semibold text-rose-700 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300">
+                    Requires Elite TM: {c.elite_tm_moves.join(', ')}
+                  </div>
+                )}
+
                 {c?.pvpoke_grades && (
-                  <div className="mt-2.5 grid grid-cols-4 divide-x divide-slate-200 rounded-lg border border-slate-200/80 bg-slate-50/70 py-1 text-center font-mono text-[10px] dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900/50">
-                    <div>
-                      <span className="text-slate-500">Cov </span>
-                      <b className="text-slate-900 dark:text-slate-100">{c.pvpoke_grades.coverage}</b>
+                  <div className="mt-2.5 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2 font-mono text-[10px] dark:border-slate-800 dark:bg-slate-900/50">
+                    <div className="grid grid-cols-2 gap-2 text-center">
+                      <div title="Weighted Matchup Quality: weighted win-margin quality from 1-shield member matchups. Not conventional matchup coverage.">
+                        <span className="text-slate-500">Weighted Matchup Quality </span>
+                        <b className="text-slate-900 dark:text-slate-100">{wmqGrade} ({wmqPct}%)</b>
+                      </div>
+                      <div title="Meta Coverage: percentage of opponents where at least one team member wins its 1-shield individual 1v1 matchup.">
+                        <span className="text-slate-500">Meta Coverage </span>
+                        <b className="text-slate-900 dark:text-slate-100">{metaPct}% ({metaWeightedPct}% weighted)</b>
+                      </div>
                     </div>
-                    <div>
-                      <span className="text-slate-500">Bulk </span>
-                      <b className="text-slate-900 dark:text-slate-100">{c.pvpoke_grades.bulk}</b>
+                    <div className="mt-1.5 grid grid-cols-3 divide-x divide-slate-200 text-center dark:divide-slate-800">
+                      <div>
+                        <span className="text-slate-500">Bulk </span>
+                        <b className="text-slate-900 dark:text-slate-100">{c.pvpoke_grades.bulk}</b>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Safety </span>
+                        <b className="text-slate-900 dark:text-slate-100">{c.pvpoke_grades.safety}</b>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Consistency </span>
+                        <b className="text-slate-900 dark:text-slate-100">{c.pvpoke_grades.consistency}</b>
+                      </div>
                     </div>
-                    <div>
-                      <span className="text-slate-500">Safe </span>
-                      <b className="text-slate-900 dark:text-slate-100">{c.pvpoke_grades.safety}</b>
+                    <div className="mt-1 text-center font-sans text-[10px] text-slate-500">
+                      Weighted Matchup Quality grade F means low weighted win-margin quality, not poor conventional coverage. Meta Coverage uses individual 1v1 results, not full 3v3 battles.
                     </div>
-                    <div>
-                      <span className="text-slate-500">Cons </span>
-                      <b className="text-slate-900 dark:text-slate-100">{c.pvpoke_grades.consistency}</b>
+                  </div>
+                )}
+
+                {c && counts && (
+                  <div className="mt-2">
+                    <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                      Meta Coverage — at least one winning 1-shield individual 1v1 answer across {metaTotal} unique base-species opponents
+                    </div>
+                    <div className="mt-1 grid grid-cols-2 gap-1 text-center font-mono text-[10px]">
+                      <div className="rounded border border-teal-200 bg-teal-50/60 py-1 dark:border-teal-900 dark:bg-teal-950/30">
+                        <div className="text-slate-500">Unweighted</div>
+                        <b>{metaPct}%</b>
+                      </div>
+                      <div className="rounded border border-teal-200 bg-teal-50/60 py-1 dark:border-teal-900 dark:bg-teal-950/30">
+                        <div className="text-slate-500">Weighted</div>
+                        <b>{metaWeightedPct}%</b>
+                      </div>
+                    </div>
+                    <div className="mt-1 text-[10px] text-slate-500">
+                      Answered {metaAnswered}/{metaTotal} opponents · No winning answer: {metaUnanswered}
+                    </div>
+                    <div className="mt-1 grid grid-cols-4 gap-1 text-center font-mono text-[10px]">
+                      <div className="rounded border border-emerald-200 bg-emerald-50/60 py-1 dark:border-emerald-900 dark:bg-emerald-950/30">
+                        <div className="text-slate-500">3 members win</div>
+                        <b>{counts.excellent}</b>
+                      </div>
+                      <div className="rounded border border-sky-200 bg-sky-50/60 py-1 dark:border-sky-900 dark:bg-sky-950/30">
+                        <div className="text-slate-500">2 members win</div>
+                        <b>{counts.good}</b>
+                      </div>
+                      <div className="rounded border border-amber-200 bg-amber-50/60 py-1 dark:border-amber-900 dark:bg-amber-950/30">
+                        <div className="text-slate-500">1 member wins</div>
+                        <b>{counts.fragile}</b>
+                      </div>
+                      <div className="rounded border border-rose-200 bg-rose-50/60 py-1 dark:border-rose-900 dark:bg-rose-950/30">
+                        <div className="text-slate-500">No winning answer</div>
+                        <b>{counts.uncovered}</b>
+                      </div>
+                    </div>
+                    <div className="mt-1 text-[10px] text-slate-500">
+                      Tied member matchups: {counts.tie_matchups ?? 0} across {counts.tie_rows ?? 0} opponent(s). Ties count as neither wins nor losses, so a tie is not a Meta Coverage answer.
                     </div>
                   </div>
                 )}
 
                 {c && (c.battle_win_0v0 !== undefined || c.battle_win_1v1 !== undefined) && (
-                  <div className="mt-3 grid grid-cols-3 divide-x divide-slate-200 rounded-lg border border-slate-200/80 bg-slate-50/70 py-1.5 text-center font-mono text-[11px] dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900/50">
-                    <div>
-                      <span className="text-slate-500">0v0 </span>
-                      <b className="text-slate-900 dark:text-slate-100">{c.battle_win_0v0 ?? 0}%</b>
+                  <div className="mt-3">
+                    <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500" title="These are separate 0-shield, 1-shield and 2-shield individual 1v1 simulations. They are not complete 3v3 battle simulations.">
+                      Shield results — individual 1v1 simulations (any member wins; not complete 3v3 battles)
                     </div>
-                    <div>
-                      <span className="text-slate-500">1v1 </span>
-                      <b className="text-teal-600 dark:text-teal-400">{c.battle_win_1v1 ?? 0}%</b>
+                    <div className="mt-1 grid grid-cols-3 divide-x divide-slate-200 rounded-lg border border-slate-200/80 bg-slate-50/70 py-1.5 text-center font-mono text-[11px] dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900/50">
+                      <div>
+                        <span className="text-slate-500">0v0 </span>
+                        <b className="text-slate-900 dark:text-slate-100">{c.battle_win_0v0 ?? 0}%</b>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">1v1 </span>
+                        <b className="text-teal-600 dark:text-teal-400">{c.battle_win_1v1 ?? 0}%</b>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">2v2 </span>
+                        <b className="text-slate-900 dark:text-slate-100">{c.battle_win_2v2 ?? 0}%</b>
+                      </div>
                     </div>
-                    <div>
-                      <span className="text-slate-500">2v2 </span>
-                      <b className="text-slate-900 dark:text-slate-100">{c.battle_win_2v2 ?? 0}%</b>
-                    </div>
+                    {c.matchup_bands && (
+                      <div className="mt-1 text-[10px] text-slate-500">
+                        Matchup bands: comfortable wins {c.matchup_bands.comfortable_win}, close wins {c.matchup_bands.close_win}, ties{' '}
+                        {c.matchup_bands.tie ?? 0}, close losses {c.matchup_bands.close_loss}, heavy losses {c.matchup_bands.heavy_loss}
+                      </div>
+                    )}
+                    {c.shield_coverage_note && (
+                      <div className="mt-1 text-[10px] text-slate-400">{c.shield_coverage_note}</div>
+                    )}
                   </div>
                 )}
 
                 <div className="mt-3 divide-y divide-slate-100 text-xs dark:divide-slate-800">
                   {tm.members.map((m) => (
-                    <div key={m.id} className="flex items-center justify-between py-2">
-                      <div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {roleBadge(m.battle_role, m.switch_win_rate)}
-                          <button
-                            type="button"
-                            onClick={() => onInspectId(m.id)}
-                            className="text-left font-semibold text-slate-900 hover:text-teal-600 dark:text-slate-100 dark:hover:text-teal-400"
-                          >
-                            {m.name}
-                          </button>
+                    <div key={m.id} className="py-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {roleBadge(m.battle_role, m.switch_win_rate)}
+                            <button
+                              type="button"
+                              onClick={() => onInspectId(m.id)}
+                              className="text-left font-semibold text-slate-900 hover:text-teal-600 dark:text-slate-100 dark:hover:text-teal-400"
+                            >
+                              {m.name}
+                            </button>
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-500">
+                            {roleText(m.role)} · {m.iv} · #{m.sp_rank} (IV #{m.iv_rank})
+                          </div>
                         </div>
-                        <div className="mt-0.5 text-[11px] text-slate-500">
-                          {m.role} · {m.iv} · #{m.sp_rank} (IV #{m.iv_rank})
+                        <div className="text-right font-mono text-slate-600 dark:text-slate-300">
+                          CP {m.target_cp || m.cp}
                         </div>
                       </div>
-                      <div className="text-right font-mono text-slate-600 dark:text-slate-300">
-                        CP {m.target_cp || m.cp}
-                      </div>
+                      {m.recommended_moveset && (
+                        <div className="mt-1 text-[11px] text-slate-600 dark:text-slate-300">
+                          Moves: {m.recommended_moveset}
+                        </div>
+                      )}
+                      {m.move_plan && (m.move_plan.needs_tm.length > 0 || m.move_plan.needs_elite_tm.length > 0 || m.move_plan.elite_upgrades.length > 0) && (
+                        <div className="mt-0.5 text-[10px] text-slate-500">
+                          {m.move_plan.needs_tm.length > 0 && <>Needs TM: {m.move_plan.needs_tm.join(', ')}. </>}
+                          {m.move_plan.needs_elite_tm.length > 0 && <>Elite TM required: {m.move_plan.needs_elite_tm.join(', ')}. </>}
+                          {m.move_plan.elite_upgrades.length > 0 && <>Meta Elite upgrade not used: {m.move_plan.elite_upgrades.join(', ')}. </>}
+                        </div>
+                      )}
+                      {m.role_reason && (
+                        <div className="mt-0.5 text-[10px] text-slate-500">{m.role_reason}</div>
+                      )}
                     </div>
                   ))}
                 </div>
 
-                {c?.holes && c.holes.length > 0 && (
+                {c?.archetype_reasons && c.archetype_reasons.length > 0 && (
                   <div className="mt-2 border-t border-slate-100 pt-2 text-[11px] text-slate-500 dark:border-slate-800">
-                    Watch out for: {c.holes.slice(0, 3).map((h) => h.name).join(', ')}
+                    {c.archetype_reasons.slice(0, 3).join(' ')}
+                  </div>
+                )}
+
+                {whyLines.length > 0 && (
+                  <div className="mt-2 border-t border-slate-100 pt-2 text-[11px] text-slate-600 dark:border-slate-800 dark:text-slate-300">
+                    <div className="font-semibold text-slate-700 dark:text-slate-200">Why it works</div>
+                    <ul className="mt-1 list-disc pl-4">
+                      {whyLines.slice(0, 4).map((line, idx) => (
+                        <li key={idx}>{line}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {extraMainThreats.length > 0 && (
+                  <div className="mt-2 border-t border-slate-100 pt-2 text-[11px] text-rose-700 dark:border-slate-800 dark:text-rose-300">
+                    Main threats: {extraMainThreats.join(', ')}
+                  </div>
+                )}
+
+                {c?.shared_weaknesses && c.shared_weaknesses.length > 0 && (
+                  <div className="mt-2 border-t border-slate-100 pt-2 text-[11px] text-slate-500 dark:border-slate-800">
+                    Shared weaknesses (all 3 members lose, ties excluded):{' '}
+                    {c.shared_weaknesses.slice(0, 4).map((sw) => sw.name).join(', ')}
+                  </div>
+                )}
+
+                {cost && (
+                  <div className="mt-2 border-t border-slate-100 pt-2 text-[11px] text-slate-500 dark:border-slate-800">
+                    Known build cost: {formatNum(cost.stardust)} dust · {formatNum(cost.candy)} candy · {formatNum(cost.xl_candy)} XL
+                    {cost.second_move_dust > 0 && <> (includes {formatNum(cost.second_move_dust)} dust second move)</>}
+                    {cost.fast_tm + cost.charged_tm > 0 && <> · {cost.fast_tm + cost.charged_tm} regular TM</>}
+                    {cost.elite_fast_tm + cost.elite_charged_tm > 0 && <> · {cost.elite_fast_tm + cost.elite_charged_tm} Elite TM</>}
+                    {cost.allocation_status && <> · Inventory: {cost.allocation_status.replace(/_/g, ' ')}</>}
+                    {cost.unknown_costs.length > 0 && (
+                      <div className="mt-0.5 text-amber-600 dark:text-amber-400">
+                        Unknown cost: {cost.unknown_costs.join('; ')}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {c && (c.meta_weight_source || c.meta_weight_note) && (
+                  <div className="mt-2 text-[10px] text-slate-400">
+                    Meta weighting: {c.meta_weight_source}
+                    {c.meta_weight_actual_usage ? ' (actual usage)' : ' (ranking-based estimate, not actual usage)'}.
+                    {c.meta_weight_note ? ` ${c.meta_weight_note}` : ''}
                   </div>
                 )}
               </div>
@@ -1129,7 +1435,9 @@ export const PvpTab: React.FC<BattleTabProps> = ({ report, onInspectId, onNotify
           })}
           {lg.teams.length === 0 && (
             <div className="col-span-full rounded-xl border border-slate-200/80 bg-white p-8 text-center text-sm text-slate-500 dark:border-slate-800/90 dark:bg-[#0F1B28]">
-              Not enough distinct PvP-eligible species in {lg.league} to build 3-mon squads yet.
+              {lg.recommendation_notes && lg.recommendation_notes.length > 0
+                ? `No suitable team found for ${lg.league}. See the reasons above.`
+                : `Not enough distinct PvP-eligible species in ${lg.league} to build 3-mon squads yet.`}
             </div>
           )}
         </div>
@@ -1153,29 +1461,43 @@ export const PvpTab: React.FC<BattleTabProps> = ({ report, onInspectId, onNotify
                   {sp.battle_win_rate !== undefined && (
                     <span className="shrink-0 font-mono text-xs font-bold text-teal-700 dark:text-teal-300">
                       {sp.kind === 'pvp'
-                        ? `Grade ${sp.battle_grade || '?'}${sp.threat_score !== undefined ? ` · Threat ${sp.threat_score}` : ` · ${sp.battle_win_rate}%`}`
+                        ? `Grade ${sp.battle_grade || '?'}${sp.threat_score !== undefined ? ` · Threat ${sp.threat_score}` : ` · ${sp.battle_win_rate}% 1v1 win rate`}`
                         : `${sp.battle_win_rate} eDPS`}
                     </span>
                   )}
                 </div>
 
                 {sp.pvpoke_grades && (
-                  <div className="mt-2.5 grid grid-cols-4 divide-x divide-slate-200 rounded-lg border border-slate-200/80 bg-slate-50/70 py-1 text-center font-mono text-[10px] dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900/50">
-                    <div>
-                      <span className="text-slate-500">Cov </span>
-                      <b className="text-slate-900 dark:text-slate-100">{sp.pvpoke_grades.coverage}</b>
+                  <div className="mt-2.5 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2 font-mono text-[10px] dark:border-slate-800 dark:bg-slate-900/50">
+                    <div className="grid grid-cols-2 gap-2 text-center">
+                      <div title="Weighted Matchup Quality: weighted win-margin quality from 1-shield member matchups. Not conventional matchup coverage.">
+                        <span className="text-slate-500">Weighted Matchup Quality </span>
+                        <b className="text-slate-900 dark:text-slate-100">
+                          {sp.weighted_matchup_quality_grade ?? sp.pvpoke_grades.weighted_matchup_quality ?? sp.pvpoke_grades.coverage}
+                          {sp.weighted_matchup_quality_pct !== undefined ? ` (${sp.weighted_matchup_quality_pct}%)` : ''}
+                        </b>
+                      </div>
+                      <div title="Meta Coverage: percentage of opponents where at least one team member wins its 1-shield individual 1v1 matchup.">
+                        <span className="text-slate-500">Meta Coverage </span>
+                        <b className="text-slate-900 dark:text-slate-100">
+                          {sp.meta_coverage_pct !== undefined ? `${sp.meta_coverage_pct}%` : '—'}
+                          {sp.weighted_meta_coverage_pct !== undefined ? ` (${sp.weighted_meta_coverage_pct}% weighted)` : ''}
+                        </b>
+                      </div>
                     </div>
-                    <div>
-                      <span className="text-slate-500">Bulk </span>
-                      <b className="text-slate-900 dark:text-slate-100">{sp.pvpoke_grades.bulk}</b>
-                    </div>
-                    <div>
-                      <span className="text-slate-500">Safe </span>
-                      <b className="text-slate-900 dark:text-slate-100">{sp.pvpoke_grades.safety}</b>
-                    </div>
-                    <div>
-                      <span className="text-slate-500">Cons </span>
-                      <b className="text-slate-900 dark:text-slate-100">{sp.pvpoke_grades.consistency}</b>
+                    <div className="mt-1.5 grid grid-cols-3 divide-x divide-slate-200 text-center dark:divide-slate-800">
+                      <div>
+                        <span className="text-slate-500">Bulk </span>
+                        <b className="text-slate-900 dark:text-slate-100">{sp.pvpoke_grades.bulk}</b>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Safety </span>
+                        <b className="text-slate-900 dark:text-slate-100">{sp.pvpoke_grades.safety}</b>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Consistency </span>
+                        <b className="text-slate-900 dark:text-slate-100">{sp.pvpoke_grades.consistency}</b>
+                      </div>
                     </div>
                   </div>
                 )}

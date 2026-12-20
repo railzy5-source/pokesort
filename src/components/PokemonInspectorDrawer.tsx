@@ -823,6 +823,9 @@ export const PokemonInspectorDrawer: React.FC<PokemonInspectorDrawerProps> = ({
                     Moves simulated: <b className="text-slate-900 dark:text-slate-100">{simBattle.moves_used.join(' + ')}</b> · Avg 1v1 Rating:{' '}
                     <span className="font-mono font-semibold">{simBattle.avg_rating_1v1}</span>
                   </div>
+                  <div className="mt-1 text-[10px] text-slate-500">
+                    0v0 / 1v1 / 2v2 are individual 1v1 simulations against the top 25 meta, not complete 3v3 battles.
+                  </div>
                 </div>
 
                 <div className="grid gap-3 sm:grid-cols-2">
@@ -1159,6 +1162,9 @@ export const PokemonInspectorDrawer: React.FC<PokemonInspectorDrawerProps> = ({
                     </div>
                     <div className="mt-2 text-[11px] text-slate-500">
                       Moveset: {sandboxResult.pvp_summary.moves_used.join(' + ')}
+                    </div>
+                    <div className="mt-1 text-[10px] text-slate-500">
+                      0v0 / 1v1 / 2v2 are individual 1v1 simulations, not complete 3v3 battles.
                     </div>
                   </div>
                 )}
