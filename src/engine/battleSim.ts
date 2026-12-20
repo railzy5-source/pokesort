@@ -16,11 +16,16 @@ import {
 import { ivStr } from './pgsParser';
 import type {
   BreakpointHit,
+  MatchupBand,
   MonModel,
   PvpBattleSummary,
   PvPokeMove,
   PvPokeSpecies,
   SavedPartyAudit,
+  TeamAnswerRow,
+  TeamMovePlan,
+  TeamSharedWeakness,
+  ThreatWeightInfo,
 } from './types';
 
 export interface SimMoveSpec {
@@ -120,6 +125,7 @@ function resolveMovesetForSpecies(
   capOrCup: number | string,
   mon?: MonModel | null,
   overrideIds?: { fastMoveId?: string; charged1Id?: string; charged2Id?: string },
+  strictOverride = false,
 ): { fast: SimMoveSpec; charged1: SimMoveSpec; charged2?: SimMoveSpec; usedCurrent: boolean } {
   let fast: SimMoveSpec | null = null;
   let charged1: SimMoveSpec | null = null;
@@ -135,6 +141,16 @@ function resolveMovesetForSpecies(
   }
   if (overrideIds?.charged2Id) {
     charged2 = toChargedSpec(dex.moves.get(overrideIds.charged2Id));
+  }
+
+  // A team move plan is strict: never fill a missing slot with a move the Pokémon does not own.
+  if (overrideIds && strictOverride) {
+    return {
+      fast: fast || DEFAULT_FAST,
+      charged1: charged1 || DEFAULT_CHARGED,
+      charged2: charged2 || undefined,
+      usedCurrent,
+    };
   }
 
   // Try specimen's actual current moves when species matches (not un-evolved pre-evo)
@@ -219,9 +235,10 @@ export function buildCombatant(
   capOrCup: number | string,
   mon?: MonModel | null,
   overrideIds?: { fastMoveId?: string; charged1Id?: string; charged2Id?: string },
+  strictOverride = false,
 ): Combatant {
   const st = effectiveStats(sp, a, d, s, level, isShadow);
-  const mv = resolveMovesetForSpecies(sp, dex, capOrCup, mon, overrideIds);
+  const mv = resolveMovesetForSpecies(sp, dex, capOrCup, mon, overrideIds, strictOverride);
   return {
     uid: mon?.uid || sp.speciesId,
     sid: isShadow && !sp.speciesId.endsWith('_shadow') ? `${sp.speciesId}_shadow` : sp.speciesId,
@@ -256,31 +273,641 @@ function calcMoveDmg(
   return Math.floor(0.5 * move.power * (effAtk / Math.max(1, effDef)) * stab * eff * 1.3) + 1;
 }
 
-function pickChargedMove(
+interface DuelSide {
+  c: Combatant;
+  isA: boolean;
+  hp: number;
+  energy: number;
+  shields: number;
+  atkStage: number;
+  defStage: number;
+  cooldown: number; // milliseconds
+  hasActed: boolean;
+  faintSource: 'fast' | 'charged' | null;
+  pendingFast: { move: SimMoveSpec; startTurn: number; readyTurn: number } | null;
+  turnsToKO: number;
+  charged: SimMoveSpec[]; // sorted by energy, like PvPoke activeChargedMoves
+}
+
+function moveSelfBuffing(m: SimMoveSpec): boolean {
+  if (!m.buffs || Number(m.buffApplyChance ?? 0) !== 1) return false;
+  // PvPoke treats guaranteed opponent debuffs and positive self buffs as
+  // "self buffing" moves, including defense boosts such as Drain Punch.
+  if (m.buffTarget === 'opponent') return true;
+  if (m.buffTarget === 'self' || m.buffTarget === 'both') {
+    return Boolean(m.buffs[0] > 0 || m.buffs[1] > 0);
+  }
+  return false;
+}
+
+function moveSelfDebuffing(m: SimMoveSpec): boolean {
+  return (
+    m.buffTarget === 'self' &&
+    Number(m.buffApplyChance ?? 0) >= 0.5 &&
+    Boolean(m.buffs && (m.buffs[0] < 0 || m.buffs[1] < 0))
+  );
+}
+
+function moveSelfAttackDebuffing(m: SimMoveSpec): boolean {
+  return moveSelfDebuffing(m) && Boolean(m.buffs?.[0] && m.buffs[0] < 0);
+}
+
+function moveSelfDefenseDebuffing(m: SimMoveSpec): boolean {
+  return moveSelfDebuffing(m) && Boolean(m.buffs?.[1] && m.buffs[1] < 0);
+}
+
+function damageWith(
   att: Combatant,
   def: Combatant,
-  energy: number,
-  stageAtk: number,
-  stageDef: number,
-  shieldsLeftDef: number,
-): SimMoveSpec | null {
-  const cands = [att.charged1, att.charged2].filter((c): c is SimMoveSpec => Boolean(c && energy >= c.energy));
-  if (cands.length === 0) return null;
-  if (cands.length === 1) return cands[0];
+  mv: SimMoveSpec,
+  attAtkStage: number,
+  defDefStage: number,
+): number {
+  const effAtk = att.atk * stageMult(attAtkStage);
+  const effDef = def.def * stageMult(defDefStage);
+  const stab = att.types.includes(mv.type) ? STAB : 1.0;
+  const eff = typeEff(mv.type, def.types);
+  return Math.floor(0.5 * mv.power * (effAtk / Math.max(1, effDef)) * stab * eff * 1.3) + 1;
+}
 
-  // Pick move maximizing DPE; if shields remain, slightly favor cheapest ready move to bait or fast nuke
-  let best = cands[0];
-  let bestVal = -1;
-  for (const c of cands) {
-    const dmg = calcMoveDmg(c, att, def, stageAtk, stageDef);
-    const dpe = dmg / Math.max(1, c.energy);
-    const val = shieldsLeftDef > 0 ? dpe * 0.65 + (100 - c.energy) * 0.015 : dmg >= def.maxHp * 0.4 ? dmg : dpe * 100;
-    if (val > bestVal) {
-      bestVal = val;
-      best = c;
+function orderedCharged(att: Combatant, def: Combatant): SimMoveSpec[] {
+  const list = [att.charged1, att.charged2].filter((m): m is SimMoveSpec => Boolean(m));
+  const baseDmg = new Map<SimMoveSpec, number>();
+  for (const m of list) baseDmg.set(m, damageWith(att, def, m, 0, 0));
+  list.sort((a, b) => a.energy - b.energy);
+  // PvPoke-like equal-energy ordering: a non-self-debuffing second move moves
+  // ahead when it has a buff or does more damage.
+  if (list.length > 1 && list[0].energy === list[1].energy) {
+    const second = list[1];
+    if (!moveSelfDebuffing(second) && ((second.buffs && second.buffs.some((b) => b !== 0)) || (baseDmg.get(second) ?? 0) > (baseDmg.get(list[0]) ?? 0))) {
+      list.reverse();
+    }
+  }
+  return list;
+}
+
+function dpeOf(me: DuelSide, opp: DuelSide, m: SimMoveSpec): number {
+  return damageWith(me.c, opp.c, m, me.atkStage, opp.defStage) / Math.max(1, m.energy);
+}
+
+function bestChargedFor(me: DuelSide, opp: DuelSide): SimMoveSpec | null {
+  if (me.charged.length === 0) return null;
+  let best = me.charged[0];
+  let bestDpe = dpeOf(me, opp, best);
+  for (let i = 1; i < me.charged.length; i++) {
+    const m = me.charged[i];
+    const dpe = dpeOf(me, opp, m);
+    if (
+      ((dpe - bestDpe > 0.03 && m.moveId !== 'SUPER_POWER') || dpe - bestDpe > 0.3) &&
+      (!moveSelfBuffing(best) || dpe - bestDpe > 0.3)
+    ) {
+      best = m;
+      bestDpe = dpe;
     }
   }
   return best;
+}
+
+/**
+ * Deterministic shield decision, based on PvPoke's ActionLogic.wouldShield.
+ * It asks whether losing this charged move, followed by fast-move pressure,
+ * would put the defender into a losing cycle. It also protects against
+ * high pressure attacks and large self-debuffing nukes.
+ */
+function shieldUsesDecision(move: SimMoveSpec): boolean {
+  if (!move.buffs || Number(move.buffApplyChance ?? 0) !== 1) return false;
+  // PvPoke asks wouldShield for attack-raising self moves and
+  // defense-lowering opponent moves. Other moves default to shielding.
+  if (move.buffTarget === 'opponent') return Boolean(move.buffs[1] < 0);
+  if (move.buffTarget === 'self') return Boolean(move.buffs[0] > 0);
+  return false;
+}
+
+function wouldShield(me: DuelSide, opp: DuelSide, move: SimMoveSpec): boolean {
+  let useShield = false;
+  const damage = damageWith(me.c, opp.c, move, me.atkStage, opp.defStage);
+  const postMoveHP = opp.hp - damage;
+  // PvPoke temporarily applies the move's stat change before checking the
+  // next fast-move cycle, so a self-boosting bait raises its own cycle damage.
+  let attStageForFast = me.atkStage;
+  let defStageForFast = opp.defStage;
+  if (move.buffs && move.buffApplyChance === 1) {
+    if (move.buffs[0] > 0) attStageForFast = Math.max(-4, Math.min(4, attStageForFast + move.buffs[0]));
+    else defStageForFast = Math.max(-4, Math.min(4, defStageForFast + move.buffs[1]));
+  }
+  const fastDamage = damageWith(me.c, opp.c, me.c.fast, attStageForFast, defStageForFast);
+
+  const fastAttacks =
+    Math.ceil((move.energy - Math.max(me.energy - move.energy, 0)) / Math.max(1, me.c.fast.energy)) + 1;
+  const fastAttackDamage = fastAttacks * fastDamage;
+  const cycleDamage = (fastAttackDamage + 1) * Math.max(1, opp.shields);
+  if (postMoveHP <= cycleDamage) useShield = true;
+
+  const fastDPT = fastDamage / Math.max(1, me.c.fast.turns);
+  for (const chargedMove of me.charged) {
+    // Keep PvPoke's pressure checks on all available charged moves.
+    const chargedDamage = damageWith(me.c, opp.c, chargedMove, me.atkStage, opp.defStage);
+    if (chargedDamage >= opp.hp / 1.4 && fastDPT > 1.5) useShield = true;
+    if (chargedDamage >= opp.hp - cycleDamage) useShield = true;
+  }
+  if (moveSelfAttackDebuffing(move) && damage / Math.max(1, opp.hp) > 0.55) useShield = true;
+  return useShield;
+}
+
+function applyBuffsOnFire(me: DuelSide, opp: DuelSide, move: SimMoveSpec): void {
+  if (!move.buffs || move.buffs.length < 2) return;
+  const chance = Number(move.buffApplyChance ?? 1);
+  if (chance < 0.49) return;
+  const b0 = Math.round(Number(move.buffs[0] || 0));
+  const b1 = Math.round(Number(move.buffs[1] || 0));
+  const clamp = (n: number) => Math.max(-4, Math.min(4, n));
+  if (move.buffTarget === 'opponent') {
+    opp.atkStage = clamp(opp.atkStage + b0);
+    opp.defStage = clamp(opp.defStage + b1);
+  } else if (move.buffTarget === 'both') {
+    me.atkStage = clamp(me.atkStage + b0);
+    me.defStage = clamp(me.defStage + b1);
+    opp.atkStage = clamp(opp.atkStage + b0);
+    opp.defStage = clamp(opp.defStage + b1);
+  } else {
+    me.atkStage = clamp(me.atkStage + b0);
+    me.defStage = clamp(me.defStage + b1);
+  }
+}
+
+interface DpState {
+  energy: number;
+  oppHealth: number;
+  turn: number;
+  oppShields: number;
+  moves: SimMoveSpec[];
+  attackBuff: number;
+}
+
+function insertDpState(queue: DpState[], state: DpState): void {
+  let i = 0;
+  while (i < queue.length && queue[i].turn <= state.turn) i++;
+  queue.splice(i, 0, state);
+}
+
+/**
+ * Deterministic move selection. Returns null when a fast move is best, or the
+ * charged move to fire now. This follows the structure of PvPoke's default
+ * ActionLogic: KO horizon, timing denial, farming, lethal checks, baiting and
+ * an earliest-KO plan search.
+ */
+function decideAction(me: DuelSide, opp: DuelSide, turn: number): SimMoveSpec | null {
+  if (me.charged.length === 0) return null;
+  const fastest = me.charged[0];
+  if (me.energy < fastest.energy) return null;
+  const baitShields = 1;
+  const winsCMP = me.c.atk >= opp.c.atk;
+  const fastDamage = damageWith(me.c, opp.c, me.c.fast, me.atkStage, opp.defStage);
+  const oppFastDamage = damageWith(opp.c, me.c, opp.c.fast, opp.atkStage, me.defStage);
+  const fastTurns = me.c.fast.turns;
+  const oppFastTurns = opp.c.fast.turns;
+  const oppCooldownMs = opp.cooldown;
+
+  const chargedMoveReady: number[] = [];
+  for (const m of me.charged) {
+    if (me.energy >= m.energy) chargedMoveReady.push(0);
+    else {
+      chargedMoveReady.push(Math.ceil((m.energy - me.energy) / Math.max(1, me.c.fast.energy)) * fastTurns);
+    }
+  }
+
+  let turnsToLive = Infinity;
+  const queue: { hp: number; opEnergy: number; turn: number; shields: number }[] = [];
+  if (oppCooldownMs > 0) {
+    queue.unshift({
+      hp: me.hp - oppFastDamage,
+      opEnergy: opp.energy + opp.c.fast.energy,
+      turn: oppCooldownMs / 500,
+      shields: me.shields,
+    });
+  } else {
+    queue.unshift({ hp: me.hp, opEnergy: opp.energy, turn: 0, shields: me.shields });
+  }
+
+  let guard = 0;
+  while (queue.length > 0 && guard++ < 200) {
+    const curr = queue.shift()!;
+    if (curr.hp > oppFastDamage) {
+      if (winsCMP) {
+        if (curr.turn > fastTurns) continue;
+      } else if (curr.turn > fastTurns + 1) continue;
+    }
+
+    if (curr.shields !== 0) {
+      if (curr.opEnergy >= fastest.energy) {
+        queue.unshift({
+          hp: curr.hp - 1,
+          opEnergy: curr.opEnergy - fastest.energy,
+          turn: curr.turn + 1,
+          shields: curr.shields - 1,
+        });
+      }
+    } else {
+      for (const om of opp.charged) {
+        if (curr.opEnergy >= om.energy) {
+          const moveDamage = damageWith(opp.c, me.c, om, opp.atkStage, me.defStage);
+          if (moveDamage >= curr.hp) {
+            turnsToLive = Math.min(curr.turn, turnsToLive);
+            if (me.c.atk > opp.c.atk && oppFastTurns % fastTurns === 0) turnsToLive++;
+            break;
+          }
+          queue.unshift({
+            hp: curr.hp - moveDamage,
+            opEnergy: curr.opEnergy - om.energy,
+            turn: curr.turn + 1,
+            shields: curr.shields,
+          });
+        }
+      }
+    }
+
+    if (curr.hp - oppFastDamage <= 0) {
+      turnsToLive = Math.min(curr.turn + oppFastTurns, turnsToLive);
+      break;
+    }
+    queue.unshift({
+      hp: curr.hp - oppFastDamage,
+      opEnergy: curr.opEnergy + opp.c.fast.energy,
+      turn: curr.turn + oppFastTurns,
+      shields: curr.shields,
+    });
+  }
+
+  // If the user cannot live long enough to complete a fast move, use the best
+  // available charged move instead of starting a fast move that will not land.
+  if (me.hp <= oppFastDamage * 2 && oppFastTurns === 1) turnsToLive--;
+  if (me.hp <= oppFastDamage && oppCooldownMs > 0 && oppFastTurns > 1) {
+    turnsToLive = oppCooldownMs / 500;
+    if (opp.hp > fastDamage) turnsToLive--;
+  }
+  if (me.hp <= oppFastDamage && oppCooldownMs === 0 && opp.c.fast.turns * 500 <= fastTurns * 500 + 500) {
+    if (opp.hp > fastDamage) turnsToLive--;
+  }
+  if (
+    turnsToLive * 500 < fastTurns * 500 ||
+    (turnsToLive * 500 === fastTurns * 500 && !winsCMP) ||
+    (turnsToLive * 500 === fastTurns * 500 && me.hp <= oppFastDamage)
+  ) {
+    let bestIndex = -1;
+    let bestDamage = -1;
+    for (let n = me.charged.length - 1; n >= 0; n--) {
+      if (chargedMoveReady[n] !== 0 || !me.charged[n]) continue;
+      const dmg = damageWith(me.c, opp.c, me.charged[n], me.atkStage, opp.defStage);
+      if (dmg > bestDamage && me.energy >= me.charged[n].energy) {
+        bestDamage = dmg;
+        bestIndex = n;
+      }
+      if (
+        me.energy >= me.charged[n].energy * 2 &&
+        me.c.atk > opp.c.atk &&
+        dmg * 2 > bestDamage &&
+        bestIndex >= 0
+      ) {
+        // Keep the highest damage move; double-cast value is used only when
+        // it beats the current best.
+      }
+    }
+    if (bestIndex < 0) return null;
+    return me.charged[bestIndex];
+  }
+
+  // Throw a lethal charged move when the opponent has no shields.
+  if (opp.shields === 0) {
+    for (let n = 0; n < me.charged.length; n++) {
+      const m = me.charged[n];
+      if (me.energy < m.energy) continue;
+      const dmg = damageWith(me.c, opp.c, m, me.atkStage, opp.defStage);
+      if (dmg >= opp.hp && !moveSelfDebuffing(m) && (n === 0 || (n === 1 && !baitShields)) && opp.hp > fastDamage) {
+        return m;
+      }
+    }
+  }
+
+  // Optimize move timing to deny free turns to the opponent.
+  let targetCooldown = 500;
+  if (fastTurns >= 4) targetCooldown = 1000;
+  if (fastTurns >= 3 && oppFastTurns === 5) targetCooldown = 1000;
+  if (fastTurns === 2 && oppFastTurns === 4) targetCooldown = 1000;
+  if (fastTurns === oppFastTurns) targetCooldown = 0;
+  if (fastTurns > oppFastTurns && fastTurns % oppFastTurns === 0) targetCooldown = 0;
+
+  if ((oppCooldownMs === 0 || oppCooldownMs > targetCooldown) && targetCooldown > 0) {
+    let optimizeTiming = true;
+    if (me.hp <= oppFastDamage) optimizeTiming = false;
+    const queuedFastMoves = (me.pendingFast ? 1 : 0) + 1;
+    if (me.energy + me.c.fast.energy * queuedFastMoves > 100) optimizeTiming = false;
+    let turnsPlanned = fastTurns + Math.floor(me.energy / fastest.energy);
+    if (me.c.atk < opp.c.atk) turnsPlanned++;
+    if (turnsPlanned > turnsToLive) optimizeTiming = false;
+
+    if (opp.shields === 0) {
+      for (const m of me.charged) {
+        if (me.energy >= m.energy && damageWith(me.c, opp.c, m, me.atkStage, opp.defStage) >= opp.hp) {
+          optimizeTiming = false;
+          break;
+        }
+      }
+    }
+    for (const om of opp.charged) {
+      const fastMovesFromCharged = Math.ceil((om.energy - opp.energy) / Math.max(1, opp.c.fast.energy));
+      const fastMovesInFast = Math.floor((fastTurns * 500) / (oppFastTurns * 500));
+      const turnsFromMove = fastMovesFromCharged * oppFastTurns + 1;
+      const omDamage = damageWith(opp.c, me.c, om, opp.atkStage, me.defStage);
+      let moveDamage = omDamage + oppFastDamage * fastMovesInFast;
+      if (me.shields > 0) moveDamage = 1 + oppFastDamage * fastMovesInFast;
+      if (turnsFromMove <= fastTurns && moveDamage >= me.hp) {
+        optimizeTiming = false;
+        break;
+      }
+    }
+    const fastMovesInFastMove = Math.floor((fastTurns * 500 + 500) / (oppFastTurns * 500));
+    if (me.hp <= oppFastDamage * fastMovesInFastMove) optimizeTiming = false;
+    if (optimizeTiming) return null;
+  }
+
+  const best = bestChargedFor(me, opp)!;
+  let bestDamage = damageWith(me.c, opp.c, best, me.atkStage, opp.defStage);
+  const bestDpe = bestDamage / Math.max(1, best.energy);
+  let bestCycleDamage = bestDamage + fastDamage * Math.ceil(best.energy / Math.max(1, me.c.fast.energy));
+  let minimumCycleThreshold = 2;
+
+  if (me.charged.length > 1 && !moveSelfBuffing(best) && opp.hp / Math.max(1, bestDamage) > 1 && opp.hp / Math.max(1, bestCycleDamage) > 0.8) {
+    const selfBuff = me.charged.find((m) => m !== best && moveSelfBuffing(m) && m.energy <= me.energy);
+    if (selfBuff && dpeOf(me, opp, selfBuff) / Math.max(0.001, bestDpe) > 0.6 && selfBuff.energy - best.energy <= 10) {
+      return selfBuff;
+    }
+  }
+
+  const fastestDpe = dpeOf(me, opp, fastest);
+  if (moveSelfDebuffing(best) && best.energy > fastest.energy && bestDpe / Math.max(0.001, fastestDpe) < 2) {
+    minimumCycleThreshold = 1.1;
+  }
+
+  if (opp.hp / Math.max(1, bestCycleDamage) > minimumCycleThreshold) {
+    let selected = best;
+    if (me.charged.length > 1) {
+      for (const m of me.charged) {
+        if (moveSelfDebuffing(best) && !moveSelfDebuffing(m) && bestDpe / Math.max(0.001, dpeOf(me, opp, m)) < 2) {
+          selected = m;
+        }
+        if (baitShields && opp.shields > 0 && !moveSelfDebuffing(me.charged[0]) && wouldShield(me, opp, m)) {
+          selected = me.charged[0];
+        }
+      }
+    }
+    if (me.energy < selected.energy) return null;
+    if (moveSelfDebuffing(selected)) {
+      const energyToReach = me.energy + Math.floor((100 - me.energy) / Math.max(1, me.c.fast.energy)) * me.c.fast.energy;
+      if (me.energy < energyToReach) return null;
+    }
+    return selected;
+  }
+
+  // Earliest-KO plan search. Opponent shields are assumed to block the first
+  // charged hits; the plan orders charged moves, fast moves, and farm-down.
+  const dpQueue: DpState[] = [
+    {
+      energy: me.energy,
+      oppHealth: opp.hp,
+      turn: 0,
+      oppShields: opp.shields,
+      moves: [],
+      attackBuff: 0,
+    },
+  ];
+  const finished: DpState[] = [];
+  let stateCount = 0;
+  while (dpQueue.length > 0 && stateCount++ < 350) {
+    const curr = dpQueue.shift()!;
+    curr.attackBuff = Math.max(-4, Math.min(4, curr.attackBuff));
+    if (curr.oppHealth <= 0) {
+      finished.push(curr);
+      break;
+    }
+
+    const ready: number[] = [];
+    for (const m of me.charged) {
+      if (curr.energy >= m.energy) ready.push(0);
+      else ready.push(Math.ceil((m.energy - curr.energy) / Math.max(1, me.c.fast.energy)) * fastTurns);
+    }
+
+    for (let n = 0; n < me.charged.length; n++) {
+      const m = me.charged[n];
+      const moveDamage = damageWith(me.c, opp.c, m, me.atkStage + curr.attackBuff, opp.defStage);
+      const fastSimDamage = damageWith(me.c, opp.c, me.c.fast, me.atkStage + curr.attackBuff, opp.defStage);
+      const movesToFarmDown = Math.ceil(curr.oppHealth / Math.max(1, fastSimDamage));
+      insertDpState(dpQueue, {
+        energy: curr.energy + me.c.fast.energy * movesToFarmDown,
+        oppHealth: 0,
+        turn: curr.turn + movesToFarmDown * fastTurns,
+        oppShields: curr.oppShields,
+        moves: curr.moves,
+        attackBuff: curr.attackBuff,
+      });
+
+      let attackMult = curr.attackBuff;
+      if (m.buffApplyChance === 1 && m.buffTarget === 'self' && m.buffs) {
+        attackMult += m.buffs[0];
+      }
+      if (m.buffApplyChance === 1 && m.buffTarget === 'opponent' && m.buffs) {
+        attackMult -= m.buffs[1];
+      }
+      attackMult = Math.max(-4, Math.min(4, attackMult));
+
+      if (ready[n] === 0) {
+        const newOppHealth = curr.oppShields > 0 ? curr.oppHealth - 1 : curr.oppHealth - moveDamage;
+        const newShields = curr.oppShields > 0 ? curr.oppShields - 1 : 0;
+        insertDpState(dpQueue, {
+          energy: curr.energy - m.energy,
+          oppHealth: newOppHealth,
+          turn: curr.turn + 1,
+          oppShields: newShields,
+          moves: [...curr.moves, m],
+          attackBuff: attackMult,
+        });
+
+        if (moveSelfAttackDebuffing(m) && m.buffs && m.buffs[0] < 0 && m.energy * 2 <= 100) {
+          const stackedTurns = Math.ceil((m.energy * 2 - curr.energy) / Math.max(1, me.c.fast.energy)) * fastTurns;
+          if (stackedTurns > 0) {
+            const stackedEnergy = Math.floor(stackedTurns / fastTurns) * me.c.fast.energy + curr.energy - m.energy;
+            const stackedHealth =
+              curr.oppHealth -
+              fastSimDamage * (stackedTurns / fastTurns) -
+              (curr.oppShields > 0 ? 1 : moveDamage);
+            insertDpState(dpQueue, {
+              energy: stackedEnergy,
+              oppHealth: stackedHealth,
+              turn: curr.turn + stackedTurns + 1,
+              oppShields: newShields,
+              moves: [...curr.moves, m],
+              attackBuff: attackMult,
+            });
+          }
+        }
+      } else {
+        const fastMovesCount = ready[n] / fastTurns;
+        const newEnergy = curr.energy - m.energy + me.c.fast.energy * fastMovesCount;
+        const newOppHealth =
+          curr.oppHealth - fastSimDamage * fastMovesCount - (curr.oppShields > 0 ? 1 : moveDamage);
+        insertDpState(dpQueue, {
+          energy: newEnergy,
+          oppHealth: newOppHealth,
+          turn: curr.turn + ready[n] + 1,
+          oppShields: curr.oppShields > 0 ? curr.oppShields - 1 : 0,
+          moves: [...curr.moves, m],
+          attackBuff: attackMult,
+        });
+      }
+    }
+  }
+
+  if (finished.length === 0) return null;
+  const finalMoves = finished[0].moves;
+  if (finalMoves.length === 0) return null;
+  let firstMove = finalMoves[0];
+
+  // Build toward the expensive move in the plan when bait is valuable.
+  if (baitShields && opp.shields > 0 && me.charged.length > 1) {
+    for (let i = 1; i < me.charged.length; i++) {
+      const m = me.charged[i];
+      if (me.energy < m.energy && dpeOf(me, opp, m) > dpeOf(me, opp, firstMove)) {
+        let bait = true;
+        if (dpeOf(me, opp, m) / Math.max(0.001, dpeOf(me, opp, me.charged[0])) <= 1.5 && moveSelfBuffing(me.charged[0])) {
+          bait = false;
+        }
+        if (bait) return null;
+      }
+    }
+  }
+
+  // If the opponent will not shield the larger move, do not waste the bait.
+  if (baitShields && opp.shields > 0 && me.charged.length > 1) {
+    for (let i = 1; i < me.charged.length; i++) {
+      const m = me.charged[i];
+      const ratio = dpeOf(me, opp, m) / Math.max(0.001, dpeOf(me, opp, firstMove));
+      if (me.energy >= m.energy && ratio > 1.5 && !wouldShield(me, opp, m)) firstMove = m;
+    }
+  }
+
+  const debuffingMove = finalMoves.some((m) => moveSelfDebuffing(m));
+  if (!baitShields || (opp.shields === 0 && !debuffingMove)) {
+    finalMoves.sort(
+      (a, b) =>
+        damageWith(me.c, opp.c, b, me.atkStage, opp.defStage) -
+        damageWith(me.c, opp.c, a, me.atkStage, opp.defStage),
+    );
+    firstMove = finalMoves[0];
+  } else if (opp.shields === 0 && debuffingMove) {
+    firstMove = finalMoves[0];
+  }
+
+  if (opp.shields > 0 && me.charged.length > 1) {
+    const c0 = me.charged[0];
+    if (c0.energy <= firstMove.energy && dpeOf(me, opp, c0) > dpeOf(me, opp, firstMove) && !moveSelfDebuffing(c0)) {
+      firstMove = c0;
+    }
+  }
+  if (
+    opp.shields === 0 &&
+    me.charged.length > 1 &&
+    moveSelfDebuffing(firstMove) &&
+    firstMove.energy > 50 &&
+    me.hp / me.c.maxHp > 0.5 &&
+    damageWith(me.c, opp.c, firstMove, me.atkStage, opp.defStage) / Math.max(1, opp.hp) < 0.8
+  ) {
+    firstMove = me.charged[0];
+  }
+  if (
+    me.charged.length > 1 &&
+    me.charged[0].energy === firstMove.energy &&
+    dpeOf(me, opp, me.charged[0]) > dpeOf(me, opp, firstMove) &&
+    !moveSelfDebuffing(me.charged[0])
+  ) {
+    firstMove = me.charged[0];
+  }
+  if (
+    me.charged.length > 1 &&
+    me.charged[0].energy - 10 <= firstMove.energy &&
+    dpeOf(me, opp, me.charged[0]) > dpeOf(me, opp, firstMove) &&
+    moveSelfDebuffing(firstMove) &&
+    !moveSelfDebuffing(me.charged[0])
+  ) {
+    firstMove = me.charged[0];
+  }
+  if (
+    me.charged.length > 1 &&
+    me.charged[0].energy - firstMove.energy <= 5 &&
+    dpeOf(me, opp, me.charged[0]) > dpeOf(me, opp, firstMove) &&
+    moveSelfBuffing(me.charged[0])
+  ) {
+    firstMove = me.charged[0];
+  }
+  if (baitShields && opp.shields > 0 && me.charged.length > 1) {
+    for (let i = 1; i < me.charged.length; i++) {
+      const m = me.charged[i];
+      if (me.energy >= m.energy && dpeOf(me, opp, m) > dpeOf(me, opp, firstMove)) {
+        if (moveSelfDebuffing(firstMove) && !moveSelfDebuffing(m)) firstMove = m;
+      }
+    }
+  }
+  if (opp.shields === 0 && me.charged.length > 1 && moveSelfDebuffing(firstMove)) {
+    for (let i = 1; i < me.charged.length; i++) {
+      const m = me.charged[i];
+      if (dpeOf(me, opp, m) > dpeOf(me, opp, firstMove) && !moveSelfDebuffing(m)) firstMove = m;
+    }
+  }
+  if (opp.shields > 0 && me.charged.length > 1) {
+    for (let i = 1; i < me.charged.length; i++) {
+      const m = me.charged[i];
+      if (moveSelfDebuffing(me.charged[0]) && !moveSelfDebuffing(m)) {
+        if (baitShields || opp.hp - damageWith(me.c, opp.c, me.charged[0], me.atkStage, opp.defStage) > 10) {
+          if (
+            m.energy - me.charged[0].energy <= 10 &&
+            dpeOf(me, opp, m) / Math.max(0.001, dpeOf(me, opp, me.charged[0])) > 0.7
+          ) {
+            firstMove = m;
+          }
+        }
+      }
+    }
+  }
+
+  // Defer self-debuffing moves until after a survivable opponent charged move.
+  if (moveSelfDebuffing(firstMove) && me.shields === 0 && me.energy < 100) {
+    const oppBest = bestChargedFor(opp, me);
+    if (oppBest && opp.energy >= oppBest.energy && !wouldShield(opp, me, oppBest) && !moveSelfBuffing(me.charged[0])) {
+      return null;
+    }
+  }
+
+  // Stack self-debuffing moves instead of firing them early.
+  if (moveSelfDebuffing(firstMove)) {
+    const targetEnergy = Math.floor(100 / Math.max(1, firstMove.energy)) * firstMove.energy;
+    if (me.energy < targetEnergy) {
+      const moveDamage = damageWith(me.c, opp.c, firstMove, me.atkStage, opp.defStage);
+      if (
+        (opp.hp > moveDamage || opp.shields !== 0) &&
+        (me.hp > oppFastDamage * 2 || oppFastTurns - fastTurns > 1)
+      ) {
+        return null;
+      }
+    } else if (
+      baitShields &&
+      opp.shields > 0 &&
+      me.charged[0].energy - firstMove.energy <= 10 &&
+      !moveSelfDebuffing(me.charged[0])
+    ) {
+      if (moveSelfBuffing(me.charged[0]) || wouldShield(me, opp, firstMove)) firstMove = me.charged[0];
+    }
+  }
+
+  if (me.energy < firstMove.energy) return null;
+  return firstMove;
 }
 
 function applyMoveBuffs(
@@ -309,145 +936,250 @@ function applyMoveBuffs(
   return [Math.max(-4, Math.min(4, selfAtk + b0)), Math.max(-4, Math.min(4, selfDef + b1)), oppAtk, oppDef];
 }
 
+export interface SimEvent {
+  turn: number;
+  side: 'A' | 'B';
+  kind: 'fast' | 'charged';
+  moveId: string;
+  damage: number;
+  shielded: boolean;
+  hpA: number;
+  hpB: number;
+  energyA: number;
+  energyB: number;
+}
+
 export interface MatchupResult {
   winner: 'A' | 'B' | 'tie';
   ratingA: number;
   hpLeftPctA: number;
   hpLeftPctB: number;
+  hpLeftA: number;
+  hpLeftB: number;
+  energyLeftA: number;
+  energyLeftB: number;
   turns: number;
+  trace?: SimEvent[];
 }
 
 export function simulateMatchup(
   a: Combatant,
   b: Combatant,
-  opts: { shieldsA?: number; shieldsB?: number; startEnergyA?: number; startEnergyB?: number } = {},
+  opts: {
+    shieldsA?: number;
+    shieldsB?: number;
+    startEnergyA?: number;
+    startEnergyB?: number;
+    trace?: boolean;
+  } = {},
 ): MatchupResult {
-  let hpA = a.maxHp;
-  let hpB = b.maxHp;
-  let engA = opts.startEnergyA ?? 0;
-  let engB = opts.startEnergyB ?? 0;
-  let shA = opts.shieldsA ?? 1;
-  let shB = opts.shieldsB ?? 1;
+  const makeSide = (c: Combatant, isA: boolean, energy: number, shields: number, opp: Combatant): DuelSide => ({
+    c,
+    isA,
+    hp: c.maxHp,
+    energy,
+    shields,
+    atkStage: 0,
+    defStage: 0,
+    cooldown: 0,
+    hasActed: false,
+    faintSource: null,
+    pendingFast: null,
+    turnsToKO: -1,
+    charged: orderedCharged(c, opp),
+  });
 
-  let stAtkA = 0;
-  let stDefA = 0;
-  let stAtkB = 0;
-  let stDefB = 0;
-
-  let cdA = 0;
-  let cdB = 0;
+  const sideA = makeSide(a, true, opts.startEnergyA ?? 0, opts.shieldsA ?? 1, b);
+  const sideB = makeSide(b, false, opts.startEnergyB ?? 0, opts.shieldsB ?? 1, a);
+  const sides: [DuelSide, DuelSide] = [sideA, sideB];
+  const trace: SimEvent[] | undefined = opts.trace ? [] : undefined;
+  const usePriority = a.atk !== b.atk;
+  const MAX_TURNS = 480; // 240 seconds, matching PvPoke's battle timeout
   let turn = 0;
-  const MAX_TURNS = 240; // 120 seconds (GBL switch/battle limit safety)
+  let chargedLastTurn = false;
 
-  while (hpA > 0 && hpB > 0 && turn < MAX_TURNS) {
+  while (sideA.hp > 0 && sideB.hp > 0 && turn < MAX_TURNS) {
     turn++;
-    const canActA = cdA <= 0;
-    const canActB = cdB <= 0;
+    for (const side of sides) {
+      side.cooldown = Math.max(0, side.cooldown - 500);
+      side.hasActed = false;
+    }
 
-    const throwA = canActA ? pickChargedMove(a, b, engA, stAtkA, stDefB, shB) : null;
-    const throwB = canActB ? pickChargedMove(b, a, engB, stAtkB, stDefA, shA) : null;
+    interface TurnAction {
+      side: DuelSide;
+      kind: 'fast' | 'charged';
+      move: SimMoveSpec;
+      priority: number;
+      startTurn: number;
+    }
+    const actions: TurnAction[] = [];
 
-    if (throwA || throwB) {
-      const aFirst =
-        throwA && !throwB
-          ? true
-          : !throwA && throwB
-          ? false
-          : a.atk * stageMult(stAtkA) >= b.atk * stageMult(stAtkB);
-
-      const fireCharged = (
-        attacker: Combatant,
-        defender: Combatant,
-        mv: SimMoveSpec,
-        isA: boolean,
-      ) => {
-        if (isA) engA = Math.max(0, engA - mv.energy);
-        else engB = Math.max(0, engB - mv.energy);
-
-        const defShields = isA ? shB : shA;
-        let dmg = calcMoveDmg(
-          mv,
-          attacker,
-          defender,
-          isA ? stAtkA : stAtkB,
-          isA ? stDefB : stDefA,
-        );
-        if (defShields > 0 && (dmg >= 14 || dmg >= defender.maxHp * 0.16)) {
-          if (isA) shB--;
-          else shA--;
-          dmg = 1;
-        }
-        if (isA) hpB = Math.max(0, hpB - dmg);
-        else hpA = Math.max(0, hpA - dmg);
-
-        if (isA) {
-          [stAtkA, stDefA, stAtkB, stDefB] = applyMoveBuffs(mv, stAtkA, stDefA, stAtkB, stDefB);
+    // PvPoke allows only zero-turn switches on the step after a charged move,
+    // so no new attack decision is made on that step. Cooldowns are applied
+    // only after both Pokemon decide, so each decision sees the same start-of-
+    // step cooldown state.
+    const nextCooldowns: [number, number] = [sideA.cooldown, sideB.cooldown];
+    if (!chargedLastTurn) {
+      for (const side of sides) {
+        const opp = side === sideA ? sideB : sideA;
+        if (side.hp <= 0 || side.cooldown > 0 || side.hasActed) continue;
+        side.hasActed = true;
+        const chosen = decideAction(side, opp, turn);
+        const idx = side.isA ? 0 : 1;
+        if (chosen) {
+          nextCooldowns[idx] = side.cooldown + 500;
+          actions.push({
+            side,
+            kind: 'charged',
+            move: chosen,
+            priority: 10 + (side.c.atk > opp.c.atk ? 1 : 0),
+            startTurn: turn,
+          });
         } else {
-          [stAtkB, stDefB, stAtkA, stDefA] = applyMoveBuffs(mv, stAtkB, stDefB, stAtkA, stDefA);
-        }
-      };
-
-      if (aFirst && throwA) {
-        fireCharged(a, b, throwA, true);
-        cdA = 0;
-        if (hpB <= 0) break;
-        if (throwB) {
-          fireCharged(b, a, throwB, false);
-          cdB = 0;
-        }
-      } else if (!aFirst && throwB) {
-        fireCharged(b, a, throwB, false);
-        cdB = 0;
-        if (hpA <= 0) break;
-        if (throwA) {
-          fireCharged(a, b, throwA, true);
-          cdA = 0;
+          const fast = side.c.fast;
+          nextCooldowns[idx] = side.cooldown + fast.turns * 500;
+          side.pendingFast = {
+            move: fast,
+            startTurn: turn,
+            readyTurn: turn + fast.turns - 1,
+          };
         }
       }
-      if (hpA <= 0 || hpB <= 0) break;
-      continue;
+    }
+    sideA.cooldown = nextCooldowns[0];
+    sideB.cooldown = nextCooldowns[1];
+
+    // Fast moves land when their cooldown reaches the final turn. A fast move
+    // started before a charged move also floats out on the next step.
+    for (const side of sides) {
+      const pf = side.pendingFast;
+      if (!pf || side.hp <= 0) continue;
+      if (pf.readyTurn <= turn || (chargedLastTurn && pf.startTurn < turn)) {
+        actions.push({ side, kind: 'fast', move: pf.move, priority: 0, startTurn: pf.startTurn });
+      }
     }
 
-    if (canActA) cdA = a.fast.turns;
-    if (canActB) cdB = b.fast.turns;
+    actions.sort(
+      (x, y) =>
+        y.priority - x.priority ||
+        x.startTurn - y.startTurn ||
+        (x.side === y.side ? 0 : x.side.isA ? -1 : 1),
+    );
+    let chargedUsed = false;
 
-    cdA--;
-    cdB--;
+    for (const action of actions) {
+      const me = action.side;
+      const opp = me === sideA ? sideB : sideA;
+      const move = action.move;
 
-    if (cdA === 0) {
-      const dmg = calcMoveDmg(a.fast, a, b, stAtkA, stDefB);
-      hpB = Math.max(0, hpB - dmg);
-      engA = Math.min(100, engA + a.fast.energy);
+      if (action.kind === 'fast') {
+        if (opp.hp < 1) continue;
+        if (me.hp < 1 && me.faintSource === 'charged') continue;
+        const dmg = damageWith(me.c, opp.c, move, me.atkStage, opp.defStage);
+        opp.hp = Math.max(0, opp.hp - dmg);
+        if (opp.hp <= 0) opp.faintSource = 'fast';
+        me.energy = Math.min(100, me.energy + move.energy);
+        me.pendingFast = null;
+        if (trace) {
+          trace.push({
+            turn,
+            side: me.isA ? 'A' : 'B',
+            kind: 'fast',
+            moveId: move.moveId,
+            damage: dmg,
+            shielded: false,
+            hpA: sideA.hp,
+            hpB: sideB.hp,
+            energyA: sideA.energy,
+            energyB: sideB.energy,
+          });
+        }
+        continue;
+      }
+
+      if (usePriority && me.hp <= 0 && me.faintSource === 'charged') continue;
+      if (me.energy < move.energy) continue;
+      me.energy -= move.energy;
+      chargedUsed = true;
+      let dmg = damageWith(me.c, opp.c, move, me.atkStage, opp.defStage);
+      let shielded = false;
+      // PvPoke's default shield rule always shields non-buffing charged moves,
+      // and asks wouldShield for buff/debuff moves that pass the decision gate.
+      const shouldShield = shieldUsesDecision(move) ? wouldShield(me, opp, move) : true;
+      if (opp.shields > 0 && shouldShield) {
+        opp.shields--;
+        dmg = 1;
+        shielded = true;
+      }
+      opp.hp = Math.max(0, opp.hp - dmg);
+      if (opp.hp <= 0) opp.faintSource = 'charged';
+      if (trace) {
+        trace.push({
+          turn,
+          side: me.isA ? 'A' : 'B',
+          kind: 'charged',
+          moveId: move.moveId,
+          damage: dmg,
+          shielded,
+          hpA: sideA.hp,
+          hpB: sideB.hp,
+          energyA: sideA.energy,
+          energyB: sideB.energy,
+        });
+      }
+      applyBuffsOnFire(me, opp, move);
     }
-    if (cdB === 0) {
-      const dmg = calcMoveDmg(b.fast, b, a, stAtkB, stDefA);
-      hpA = Math.max(0, hpA - dmg);
-      engB = Math.min(100, engB + b.fast.energy);
+
+    if (chargedUsed) {
+      for (const side of sides) side.cooldown = 500;
     }
+    chargedLastTurn = chargedUsed;
   }
 
+  const hpA = Math.max(0, sideA.hp);
+  const hpB = Math.max(0, sideB.hp);
+  const engA = sideA.energy;
+  const engB = sideB.energy;
   const pctA = Math.max(0, hpA / a.maxHp);
   const pctB = Math.max(0, hpB / b.maxHp);
-  const ratingA = Math.max(5, Math.min(995, Math.round(500 * (pctA + (1 - pctB)))));
-  const winner = hpA > 0 && hpB <= 0 ? 'A' : hpB > 0 && hpA <= 0 ? 'B' : pctA > pctB ? 'A' : pctB > pctA ? 'B' : 'tie';
-  return { winner, ratingA, hpLeftPctA: pctA, hpLeftPctB: pctB, turns: turn };
+  const ratingA = Math.floor(500 * ((b.maxHp - hpB) / b.maxHp) + 500 * (hpA / a.maxHp));
+  const ratingB = Math.floor(500 * ((a.maxHp - hpA) / a.maxHp) + 500 * (hpB / b.maxHp));
+  const winner = ratingA > ratingB ? 'A' : ratingB > ratingA ? 'B' : 'tie';
+  return {
+    winner,
+    ratingA,
+    hpLeftPctA: pctA,
+    hpLeftPctB: pctB,
+    hpLeftA: hpA,
+    hpLeftB: hpB,
+    energyLeftA: engA,
+    energyLeftB: engB,
+    turns: turn,
+    trace,
+  };
 }
 
 // Per-Dex meta pool cache so we only build opponent combatants once per league
 const metaCache = new WeakMap<Dex, Map<number | string, Combatant[]>>();
 
-export function getMetaPool(dex: Dex, capOrCup: number | string, limit = 25): Combatant[] {
+function buildMetaPool(
+  dex: Dex,
+  capOrCup: number | string,
+  limit: number,
+  uniqueBase: boolean,
+): Combatant[] {
   let byLeague = metaCache.get(dex);
   if (!byLeague) {
     byLeague = new Map();
     metaCache.set(dex, byLeague);
   }
-  const cacheKey = `${capOrCup}|${limit}`;
+  const cacheKey = `${capOrCup}|${uniqueBase ? 'unique-base' : 'raw'}|${limit}`;
   const cached = byLeague.get(cacheKey);
   if (cached) return cached;
 
   const list: Combatant[] = [];
   const seen = new Set<string>();
+  const seenBase = new Set<string>();
   const rawThreats = (dex.threats.get(capOrCup) || []).map(([sid]) => sid);
   const numCap = typeof capOrCup === 'number' ? capOrCup : 1500;
   const fallbackRows =
@@ -455,14 +1187,21 @@ export function getMetaPool(dex: Dex, capOrCup: number | string, limit = 25): Co
       ? (dex.pvpRows.get(capOrCup) || []).map(([sid]) => sid)
       : Array.from(dex.cupPos.get(capOrCup)?.keys() || []);
 
-  const candidates = rawThreats.length >= limit ? rawThreats : [...rawThreats, ...fallbackRows];
+  // Unique base-species pools may need rows beyond the first raw block to reach the limit.
+  const candidates = uniqueBase
+    ? [...rawThreats, ...fallbackRows]
+    : rawThreats.length >= limit
+    ? rawThreats
+    : [...rawThreats, ...fallbackRows];
 
   for (const sid of candidates) {
     if (list.length >= limit) break;
     if (seen.has(sid)) continue;
-    seen.add(sid);
-    const isSh = sid.endsWith('_shadow');
     const baseSid = sid.replace(/_shadow$/, '');
+    if (uniqueBase && seenBase.has(baseSid)) continue;
+    seen.add(sid);
+    if (uniqueBase) seenBase.add(baseSid);
+    const isSh = sid.endsWith('_shadow');
     const sp = dex.byId.get(baseSid) || dex.byId.get(sid);
     if (!sp) continue;
 
@@ -487,6 +1226,15 @@ export function getMetaPool(dex: Dex, capOrCup: number | string, limit = 25): Co
 
   byLeague.set(cacheKey, list);
   return list;
+}
+
+export function getMetaPool(dex: Dex, capOrCup: number | string, limit = 25): Combatant[] {
+  return buildMetaPool(dex, capOrCup, limit, false);
+}
+
+/** One deduplicated base-species meta pool. Use this for all team-building evaluations. */
+export function getUniqueBaseMetaPool(dex: Dex, capOrCup: number | string, limit = 40): Combatant[] {
+  return buildMetaPool(dex, capOrCup, limit, true);
 }
 
 function rankOneIvs(sp: PvPokeSpecies, cap: number, dex: Dex): { a: number; d: number; s: number; lvl: number } {
@@ -688,24 +1436,30 @@ export function evaluatePvpBattleMatrix(
 // A:4 — LEAD / SAFE SWAP / CLOSER + ARCHETYPE TEAM BATTLE SIM
 // ============================================================
 export function scoreTeamBattleCoverage(
-  members: { m: MonModel; targetSid: string; targetLvl: number }[],
+  members: { m: MonModel; targetSid: string; targetLvl: number; movePlan?: TeamMovePlan }[],
   capOrCup: number | string,
   dex: Dex,
+  poolOverride?: Combatant[],
 ): {
   win0v0: number;
   win1v1: number;
   win2v2: number;
   archetype: string;
   rolesByUid: Map<string, { battle_role: 'lead' | 'safe_swap' | 'closer'; switch_win_rate: number }>;
+  memberMetrics: Map<string, { win0: number; win1: number; winSwitch: number }>;
   holes: string[];
+  poolSize: number;
 } {
-  const pool = getMetaPool(dex, capOrCup, 25);
+  // Team building passes the exact same unique base-species pool used for scoring.
+  const pool = poolOverride ?? getUniqueBaseMetaPool(dex, capOrCup, 25);
   const combatants: { m: MonModel; c: Combatant; win0: number; win1: number; winSwitch: number }[] = [];
 
   for (const mem of members) {
     const baseSid = mem.targetSid.replace(/_shadow$/, '');
     const sp = dex.byId.get(baseSid) || mem.m.species;
     if (!sp) continue;
+    const override = mem.movePlan?.move_ids;
+    const useStrictPlan = Boolean(override && override.fastMoveId && override.charged1Id);
     const c = buildCombatant(
       sp,
       mem.m.a,
@@ -716,6 +1470,8 @@ export function scoreTeamBattleCoverage(
       dex,
       capOrCup,
       mem.m,
+      useStrictPlan ? override : undefined,
+      useStrictPlan,
     );
     let w0 = 0;
     let w1 = 0;
@@ -764,8 +1520,16 @@ export function scoreTeamBattleCoverage(
     if (any2) teamW2++;
   }
 
-  // Assign Lead / Safe Swap (+1 fast move energy win rate) / Closer (0v0 shield win rate)
+  // Assign fallback roles. Team recommendations use assignTeamRoles() with all six orders instead.
   const rolesByUid = new Map<string, { battle_role: 'lead' | 'safe_swap' | 'closer'; switch_win_rate: number }>();
+  const memberMetrics = new Map<string, { win0: number; win1: number; winSwitch: number }>();
+  for (const x of combatants) {
+    memberMetrics.set(x.m.uid, {
+      win0: Math.round(x.win0 * 10) / 10,
+      win1: Math.round(x.win1 * 10) / 10,
+      winSwitch: Math.round(x.winSwitch * 10) / 10,
+    });
+  }
   if (combatants.length === 3) {
     const sortedBySwitch = [...combatants].sort((a, b) => b.winSwitch - a.winSwitch);
     const swapPick = sortedBySwitch[0];
@@ -816,7 +1580,9 @@ export function scoreTeamBattleCoverage(
     win2v2: pool.length ? Math.round((teamW2 * 1000) / pool.length) / 10 : 0,
     archetype,
     rolesByUid,
+    memberMetrics,
     holes: holes.slice(0, 6),
+    poolSize: pool.length,
   };
 }
 
@@ -955,17 +1721,41 @@ export interface PvPokeTeamOverview {
   score: number;
   grade: string;
   threatScore: number;
+  /** Legacy name; same value as weightedMatchupQualityGrade. */
   coverageGrade: string;
   bulkGrade: string;
   safetyGrade: string;
   consistencyGrade: string;
+  /** Legacy name; same value as weightedMatchupQualityPct. */
   coveragePct: number;
+  /** Weighted win-margin quality from 1-shield member matchups. Formula unchanged. */
+  weightedMatchupQualityPct: number;
+  weightedMatchupQualityGrade: string;
+  /** Unweighted percentage of unique-base opponents where at least one member wins a 1-shield matchup. */
+  metaCoveragePct: number;
+  /** Same meta coverage, weighted by the existing rank-decayed meta weights. */
+  weightedMetaCoveragePct: number;
+  metaCoverageAnswered: number;
+  metaCoverageTotal: number;
+  metaCoverageUnanswered: number;
+  metaCoverageByAnswerCount: { one: number; two: number; three: number };
   bulkPct: number;
   safetyScore: number;
   consistencyScore: number;
   avgBulk: number;
   bulkGoal: number;
-  topThreats: { name: string; sid: string; rating: number; rank: number; beatenBy: string[]; beats: string[] }[];
+  topThreats: { name: string; sid: string; rating: number; rank: number; beatenBy: string[]; beats: string[]; answers?: number; weight?: number }[];
+  answerRows: TeamAnswerRow[];
+  answerCounts: { excellent: number; good: number; fragile: number; uncovered: number; tie_matchups: number; tie_rows: number };
+  sharedWeaknesses: TeamSharedWeakness[];
+  matchupBands: Record<MatchupBand, number>;
+  sharedWeaknessPenalty: number;
+  /** Legacy alias of weightedMatchupQualityPct. */
+  weightedCoveragePct: number;
+  metaWeightSource: string;
+  metaWeightNote: string;
+  metaWeightActualUsage: boolean;
+  poolSize: number;
 }
 
 export interface PvPokeTeamPrecomputed {
@@ -973,12 +1763,20 @@ export interface PvPokeTeamPrecomputed {
   metaBaseSids: string[];
   metaRanks: number[];
   isMetaFlags: boolean[];
+  metaWeights: number[];
+  metaWeightSource: string;
+  metaWeightNote: string;
+  metaWeightActualUsage: boolean;
   // oppRatings[candIdx][oppIdx], oppScores[candIdx][oppIdx]
   oppRatings: Float64Array[];
   oppScores: Float64Array[];
   bulks: number[];
   safeties: number[];
   consistencies: number[];
+  /** Per-candidate 0-shield win percentage against the same meta pool (role scoring input). */
+  roleWin0?: number[];
+  /** Per-candidate safe-switch win percentage against the same meta pool (role scoring input). */
+  roleWinSwitch?: number[];
 }
 
 export function precomputePvPokeCandidateMatrix(
@@ -986,8 +1784,9 @@ export function precomputePvPokeCandidateMatrix(
   capOrCup: number | string,
   dex: Dex,
   limit = 40,
+  weightInfo?: ThreatWeightInfo,
 ): PvPokeTeamPrecomputed {
-  const metaPool = getMetaPool(dex, capOrCup, limit);
+  const metaPool = getUniqueBaseMetaPool(dex, capOrCup, limit);
   const rawThreats = dex.threats.get(capOrCup) || [];
   const metaSet = new Set<string>();
   const rankBySid = new Map<string, number>();
@@ -1002,16 +1801,30 @@ export function precomputePvPokeCandidateMatrix(
   const isMetaFlags = metaPool.map(
     (opp) => metaSet.size === 0 || metaSet.has(opp.sid) || metaSet.has(opp.sid.replace(/_shadow$/, '')),
   );
+  const winfo = weightInfo || dex.getThreatWeights(capOrCup);
+  const rawMetaWeights = metaPool.map((opp) => {
+    const exact = winfo.weightsBySid.get(opp.sid);
+    const base = winfo.weightsBySid.get(opp.sid.replace(/_shadow$/, ''));
+    const w = exact ?? base ?? 1;
+    return Number.isFinite(w) && w > 0 ? w : 0;
+  });
+  const weightSum = rawMetaWeights.reduce((s, w) => s + w, 0);
+  const metaWeights = weightSum > 0 ? rawMetaWeights.map((w) => w / weightSum) : metaPool.map(() => 1 / Math.max(1, metaPool.length));
 
   const oppRatings: Float64Array[] = [];
   const oppScores: Float64Array[] = [];
   const bulks: number[] = [];
   const safeties: number[] = [];
   const consistencies: number[] = [];
+  const roleWin0: number[] = [];
+  const roleWinSwitch: number[] = [];
 
   for (const mem of candidates) {
     const rArr = new Float64Array(metaPool.length);
     const sArr = new Float64Array(metaPool.length);
+    let w0 = 0;
+    let wSwitch = 0;
+    const fastEnergyLead = mem.fast.energy;
 
     for (let o = 0; o < metaPool.length; o++) {
       const opp = metaPool[o];
@@ -1023,6 +1836,17 @@ export function precomputePvPokeCandidateMatrix(
       }
       rArr[o] = oppRating;
       sArr[o] = sc;
+      if (simulateMatchup(mem, opp, { shieldsA: 0, shieldsB: 0 }).winner === 'A') w0++;
+      if (
+        simulateMatchup(mem, opp, {
+          shieldsA: 1,
+          shieldsB: 1,
+          startEnergyA: fastEnergyLead,
+          startEnergyB: 0,
+        }).winner === 'A'
+      ) {
+        wSwitch++;
+      }
     }
 
     oppRatings.push(rArr);
@@ -1031,6 +1855,8 @@ export function precomputePvPokeCandidateMatrix(
     const roles = dex.roleScores(capOrCup, mem.sid);
     safeties.push(roles.switches ?? 60);
     consistencies.push(calculatePvPokeConsistency(mem));
+    roleWin0.push(metaPool.length > 0 ? (100 * w0) / metaPool.length : 50);
+    roleWinSwitch.push(metaPool.length > 0 ? (100 * wSwitch) / metaPool.length : 50);
   }
 
   return {
@@ -1038,11 +1864,17 @@ export function precomputePvPokeCandidateMatrix(
     metaBaseSids,
     metaRanks,
     isMetaFlags,
+    metaWeights,
+    metaWeightSource: winfo.source,
+    metaWeightNote: winfo.note,
+    metaWeightActualUsage: winfo.actualUsage,
     oppRatings,
     oppScores,
     bulks,
     safeties,
     consistencies,
+    roleWin0,
+    roleWinSwitch,
   };
 }
 
@@ -1085,16 +1917,34 @@ export function scorePrecomputedTriplePvPoke(
       safetyGrade,
       consistencyGrade,
       coveragePct: 65,
+      weightedMatchupQualityPct: 65,
+      weightedMatchupQualityGrade: 'C',
+      metaCoveragePct: 0,
+      weightedMetaCoveragePct: 0,
+      metaCoverageAnswered: 0,
+      metaCoverageTotal: 0,
+      metaCoverageUnanswered: 0,
+      metaCoverageByAnswerCount: { one: 0, two: 0, three: 0 },
       bulkPct: Math.min(100, Math.round((avgBulk / bulkGoal) * 100)),
       safetyScore: Math.round(avgSafety * 10) / 10,
       consistencyScore: Math.round(avgConsistency * 10) / 10,
       avgBulk: Math.round(avgBulk),
       bulkGoal,
       topThreats: [],
+      answerRows: [],
+      answerCounts: { excellent: 0, good: 0, fragile: 0, uncovered: 0, tie_matchups: 0, tie_rows: 0 },
+      sharedWeaknesses: [],
+      matchupBands: { comfortable_win: 0, close_win: 0, tie: 0, close_loss: 0, heavy_loss: 0 },
+      sharedWeaknessPenalty: 0,
+      weightedCoveragePct: 65,
+      metaWeightSource: pre.metaWeightSource,
+      metaWeightNote: pre.metaWeightNote,
+      metaWeightActualUsage: pre.metaWeightActualUsage,
+      poolSize: 0,
     };
   }
 
-  const oppSummaries: { o: number; rating: number; score: number }[] = [];
+  const oppSummaries: { o: number; rating: number; score: number; weight: number }[] = [];
   for (let o = 0; o < nOpp; o++) {
     let rSum = 0;
     let sSum = 0;
@@ -1106,32 +1956,121 @@ export function scorePrecomputedTriplePvPoke(
       o,
       rating: Math.floor(rSum / nMem),
       score: sSum / nMem,
+      weight: pre.metaWeights[o] ?? 1 / Math.max(1, nOpp),
     });
   }
   oppSummaries.sort((a, b) => b.score - a.score);
+
+  const bandOf = (oppRating: number): MatchupBand =>
+    oppRating <= 350
+      ? 'comfortable_win'
+      : oppRating < 500
+      ? 'close_win'
+      : oppRating === 500
+      ? 'tie'
+      : oppRating <= 650
+      ? 'close_loss'
+      : 'heavy_loss';
 
   const pickedBaseSids = new Set<string>();
   let threatSum = 0;
   let threatCount = 0;
   const topThreats: PvPokeTeamOverview['topThreats'] = [];
+  const answerRows: TeamAnswerRow[] = [];
+  const sharedWeaknesses: TeamSharedWeakness[] = [];
+  const answerCounts = { excellent: 0, good: 0, fragile: 0, uncovered: 0, tie_matchups: 0, tie_rows: 0 };
+  const matchupBands: Record<MatchupBand, number> = { comfortable_win: 0, close_win: 0, tie: 0, close_loss: 0, heavy_loss: 0 };
+  let weightedQuality = 0;
+  let weightSum = 0;
+  let sharedWeightedSeverity = 0;
+  let metaCoverageAnswered = 0;
+  let metaCoverageTotal = 0;
+  let metaAnsweredWeight = 0;
+  const metaCoverageByAnswerCount = { one: 0, two: 0, three: 0 };
 
   for (const item of oppSummaries) {
     const opp = pre.metaPool[item.o];
     const baseSid = pre.metaBaseSids[item.o];
-    if (pickedBaseSids.has(baseSid)) continue;
-    pickedBaseSids.add(baseSid);
+    const alreadyUsed = pickedBaseSids.has(baseSid);
+    const memberResults = indices.map((idx, pos) => {
+      const r = pre.oppRatings[idx][item.o];
+      const winner: 'member' | 'opponent' | 'tie' = r < 500 ? 'member' : r > 500 ? 'opponent' : 'tie';
+      return {
+        uid: members[pos]?.uid || String(pos),
+        name: members[pos]?.name || `Member ${pos + 1}`,
+        opponent_rating: r,
+        winner,
+        band: bandOf(r),
+      };
+    });
+    const answers = memberResults.filter((m) => m.winner === 'member').length;
+    const ties = memberResults.filter((m) => m.winner === 'tie').length;
+    const losses = memberResults.filter((m) => m.winner === 'opponent').length;
+    const coverage: TeamAnswerRow['coverage'] =
+      answers >= 3 ? 'excellent' : answers === 2 ? 'good' : answers === 1 ? 'fragile' : 'uncovered';
 
-    if (threatCount < 6) {
+    if (!alreadyUsed) {
+      pickedBaseSids.add(baseSid);
+      const row: TeamAnswerRow = {
+        name: opp.name,
+        sid: baseSid,
+        rank: pre.metaRanks[item.o],
+        weight: item.weight,
+        answers,
+        ties,
+        losses,
+        coverage,
+        members: memberResults,
+      };
+      answerRows.push(row);
+      answerCounts[coverage]++;
+      answerCounts.tie_rows += ties > 0 ? 1 : 0;
+      answerCounts.tie_matchups += ties;
+      for (const mr of memberResults) matchupBands[mr.band]++;
+
+      // Meta Coverage: a team answer needs at least one 1-shield win. Ties are not wins.
+      metaCoverageTotal++;
+      if (answers >= 1) {
+        metaCoverageAnswered++;
+        metaAnsweredWeight += item.weight;
+        if (answers === 1) metaCoverageByAnswerCount.one++;
+        else if (answers === 2) metaCoverageByAnswerCount.two++;
+        else metaCoverageByAnswerCount.three++;
+      }
+
+      const qualities = memberResults
+        .map((mr) => Math.max(0, Math.min(1, (500 - mr.opponent_rating) / 500)))
+        .sort((a, b) => b - a);
+      const teamQuality = Math.min(1, (qualities[0] || 0) + 0.2 * (qualities[1] || 0) + 0.1 * (qualities[2] || 0));
+      weightedQuality += item.weight * teamQuality;
+      weightSum += item.weight;
+
+      // A shared weakness means all three members lose. A tie is not a loss.
+      if (answers === 0 && ties === 0) {
+        sharedWeaknesses.push({
+          name: opp.name,
+          sid: baseSid,
+          rank: pre.metaRanks[item.o],
+          weight: item.weight,
+          members: memberResults,
+        });
+        const avgOpp = memberResults.reduce((s, mr) => s + mr.opponent_rating, 0) / Math.max(1, memberResults.length);
+        const severity = Math.max(0.25, Math.min(1, (avgOpp - 400) / 500));
+        sharedWeightedSeverity += item.weight * severity;
+      }
+    }
+
+    if (threatCount < 6 && !alreadyUsed) {
       threatSum += item.rating;
       threatCount++;
     }
-    if (item.rating > 500 && topThreats.length < 8) {
+    if (item.rating > 500 && topThreats.length < 8 && !alreadyUsed) {
       const beats: string[] = [];
       const beatenBy: string[] = [];
       for (let mPos = 0; mPos < indices.length; mPos++) {
         const r = pre.oppRatings[indices[mPos]][item.o];
-        if (r > 515) beats.push(members[mPos].name);
-        else if (r < 485) beatenBy.push(members[mPos].name);
+        if (r < 485) beats.push(members[mPos].name);
+        else if (r > 515) beatenBy.push(members[mPos].name);
       }
       topThreats.push({
         name: opp.name,
@@ -1140,25 +2079,33 @@ export function scorePrecomputedTriplePvPoke(
         rank: pre.metaRanks[item.o],
         beats,
         beatenBy,
+        answers,
+        weight: item.weight,
       });
     }
-    if (threatCount >= 6 && topThreats.length >= 8) break;
+    if (pickedBaseSids.size >= nOpp) break;
   }
 
   const threatScore = threatCount > 0 ? Math.round(threatSum / Math.max(1, threatCount)) : 700;
-  const coverageVal = Math.max(0, 1200 - threatScore);
-  const coverageGrade = pvpokeLetterGrade(coverageVal, 680);
-  const coveragePct = Math.max(0, Math.min(100, Math.round((coverageVal / 680) * 100)));
+  const weightedCoverage = weightSum > 0 ? weightedQuality / weightSum : 0;
+  const coveragePct = Math.round(Math.max(0, Math.min(100, weightedCoverage * 100)) * 10) / 10;
+  const coverageVal = (coveragePct / 100) * 680;
+  const coverageGrade = pvpokeLetterGrade(coveragePct, 100);
+  const metaCoveragePct = metaCoverageTotal > 0 ? Math.round((metaCoverageAnswered / metaCoverageTotal) * 1000) / 10 : 0;
+  const weightedMetaCoveragePct = weightSum > 0 ? Math.round((metaAnsweredWeight / weightSum) * 1000) / 10 : 0;
+  sharedWeaknesses.sort(
+    (a, b) => b.weight * (1 + (300 - Math.min(300, b.rank)) / 300) - a.weight * (1 + (300 - Math.min(300, a.rank)) / 300),
+  );
+  const sharedWeaknessPenalty = weightSum > 0 ? Math.min(25, Math.round((sharedWeightedSeverity / weightSum) * 30 * 10) / 10) : 0;
 
   const bulkPct = Math.min(100, Math.round((avgBulk / bulkGoal) * 100));
-  const covRatio = Math.max(0, Math.min(1.05, coverageVal / 680));
+  const covRatio = Math.max(0, Math.min(1.05, coveragePct / 100));
   const bulkRatio = Math.max(0, Math.min(1.05, avgBulk / bulkGoal));
   const safetyRatio = Math.max(0, Math.min(1.05, avgSafety / 98));
   const consRatio = Math.max(0, Math.min(1.05, avgConsistency / 98));
 
-  const score = Math.round(
-    Math.min(100, (covRatio * 0.4 + bulkRatio * 0.2 + safetyRatio * 0.2 + consRatio * 0.2) * 100),
-  );
+  const baseScore = Math.min(100, (covRatio * 0.4 + bulkRatio * 0.2 + safetyRatio * 0.2 + consRatio * 0.2) * 100);
+  const score = Math.max(0, Math.round((baseScore - sharedWeaknessPenalty) * 10) / 10);
 
   return {
     score,
@@ -1169,12 +2116,360 @@ export function scorePrecomputedTriplePvPoke(
     safetyGrade,
     consistencyGrade,
     coveragePct,
+    weightedMatchupQualityPct: coveragePct,
+    weightedMatchupQualityGrade: coverageGrade,
+    metaCoveragePct,
+    weightedMetaCoveragePct,
+    metaCoverageAnswered,
+    metaCoverageTotal,
+    metaCoverageUnanswered: metaCoverageTotal - metaCoverageAnswered,
+    metaCoverageByAnswerCount,
     bulkPct,
     safetyScore: Math.round(avgSafety * 10) / 10,
     consistencyScore: Math.round(avgConsistency * 10) / 10,
     avgBulk: Math.round(avgBulk),
     bulkGoal,
     topThreats,
+    answerRows,
+    answerCounts,
+    sharedWeaknesses,
+    matchupBands,
+    sharedWeaknessPenalty,
+    weightedCoveragePct: coveragePct,
+    metaWeightSource: pre.metaWeightSource,
+    metaWeightNote: pre.metaWeightNote,
+    metaWeightActualUsage: pre.metaWeightActualUsage,
+    poolSize: pickedBaseSids.size,
+  };
+}
+
+export interface EvaluatedTeamTriple {
+  i: number;
+  j: number;
+  k: number;
+  score: number;
+  coveragePct: number;
+  roleTotal: number;
+  bestRolePerm: [number, number, number];
+}
+
+export interface TeamTripleSearchStats {
+  eligible_specimens: number;
+  combinations_considered: number;
+  combinations_evaluated: number;
+  combinations_skipped: number;
+  skipped_reasons: { reason: string; count: number }[];
+  role_arrangements_evaluated: number;
+}
+
+export interface TeamTripleSearchResult {
+  top: EvaluatedTeamTriple[];
+  topQuality: EvaluatedTeamTriple[];
+  stats: TeamTripleSearchStats;
+}
+
+interface FastRoleData {
+  topMeta: number[];
+  leadOpps: number[];
+  leadScore: Float64Array;
+  countersMask: Uint32Array;
+  countersCount: Uint8Array;
+  beatMask: Uint32Array;
+  switchBase: Float64Array;
+  win0: Float64Array;
+  topPerf: Float64Array;
+  swapVsCounters: Float64Array;
+}
+
+function popcount32(x: number): number {
+  x = x - ((x >>> 1) & 0x55555555);
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+  return ((((x + (x >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24) & 0x3f;
+}
+
+function buildFastRoleData(pre: PvPokeTeamPrecomputed): FastRoleData {
+  const n = pre.oppRatings.length;
+  const allOpps = pre.metaPool.map((_, o) => o);
+  const topMeta = [...allOpps]
+    .sort((a, b) => {
+      const ra = pre.metaRanks[a] ?? 999;
+      const rb = pre.metaRanks[b] ?? 999;
+      return ra - rb || (pre.metaWeights[b] ?? 0) - (pre.metaWeights[a] ?? 0) || a - b;
+    })
+    .slice(0, 15);
+  const rankedLeads = allOpps
+    .filter((o) => (pre.metaRanks[o] ?? 999) <= 10)
+    .sort((a, b) => (pre.metaRanks[a] ?? 999) - (pre.metaRanks[b] ?? 999))
+    .slice(0, 10);
+  const leadOpps = rankedLeads.length > 0 ? rankedLeads : topMeta.slice(0, 10);
+  const leadScore = new Float64Array(n);
+  const countersMask = new Uint32Array(n);
+  const countersCount = new Uint8Array(n);
+  const beatMask = new Uint32Array(n);
+  const switchBase = new Float64Array(n);
+  const win0 = new Float64Array(n);
+  const topPerf = new Float64Array(n);
+  const swapVsCounters = new Float64Array(n * n);
+
+  const perf = (cand: number, o: number) => Math.max(-1, Math.min(1, (500 - (pre.oppRatings[cand][o] ?? 500)) / 500));
+  for (let i = 0; i < n; i++) {
+    let leadSum = 0;
+    for (const o of leadOpps) leadSum += perf(i, o);
+    leadScore[i] = 50 + 50 * (leadOpps.length > 0 ? leadSum / leadOpps.length : 0);
+    let mask = 0;
+    let beat = 0;
+    let topSum = 0;
+    for (let t = 0; t < topMeta.length; t++) {
+      const o = topMeta[t];
+      const r = pre.oppRatings[i][o] ?? 500;
+      if (r > 500) mask |= 1 << t;
+      if (r < 500) beat |= 1 << t;
+      topSum += perf(i, o);
+    }
+    countersMask[i] = mask;
+    countersCount[i] = popcount32(mask);
+    beatMask[i] = beat;
+    topPerf[i] = topMeta.length > 0 ? topSum / topMeta.length : 0;
+    switchBase[i] = pre.roleWinSwitch ? pre.roleWinSwitch[i] : 50 + 50 * topPerf[i];
+    win0[i] = pre.roleWin0 ? pre.roleWin0[i] : 50 + 50 * topPerf[i];
+  }
+
+  for (let l = 0; l < n; l++) {
+    const mask = countersMask[l];
+    if (mask === 0) continue;
+    const count = countersCount[l];
+    const oppIdx: number[] = [];
+    for (let t = 0; t < topMeta.length; t++) if (mask & (1 << t)) oppIdx.push(topMeta[t]);
+    const rowBase = l * n;
+    for (let s = 0; s < n; s++) {
+      let sum = 0;
+      for (const o of oppIdx) sum += perf(s, o);
+      swapVsCounters[rowBase + s] = sum / count;
+    }
+  }
+  return { topMeta, leadOpps, leadScore, countersMask, countersCount, beatMask, switchBase, win0, topPerf, swapVsCounters };
+}
+
+function compareTripleResults(a: EvaluatedTeamTriple, b: EvaluatedTeamTriple): number {
+  return (
+    b.score - a.score ||
+    b.coveragePct - a.coveragePct ||
+    b.roleTotal - a.roleTotal ||
+    a.i - b.i ||
+    a.j - b.j ||
+    a.k - b.k
+  );
+}
+
+function insertTopTriple(list: EvaluatedTeamTriple[], item: EvaluatedTeamTriple, limit: number): void {
+  if (limit <= 0) return;
+  if (list.length >= limit && compareTripleResults(item, list[list.length - 1]) >= 0) return;
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (compareTripleResults(item, list[mid]) < 0) hi = mid;
+    else lo = mid + 1;
+  }
+  list.splice(lo, 0, item);
+  if (list.length > limit) list.pop();
+}
+
+/**
+ * Evaluate every viable three-Pokémon combination with precomputed matchup data.
+ * No viable combination is pruned: all distinct-species triples are evaluated and all six
+ * role arrangements are scored for each triple. The only skipped triples are non-viable
+ * triples that contain two or three specimens of the same species/dex.
+ */
+export function evaluateAllTeamTriples(
+  pre: PvPokeTeamPrecomputed,
+  memberDex: number[],
+  cap: number,
+  cupKey?: string,
+  options: { keepTop?: number; qualityMinCoveragePct?: number; qualityMinScore?: number } = {},
+): TeamTripleSearchResult {
+  const n = pre.oppRatings.length;
+  const nOpp = pre.metaPool.length;
+  const keepTop = options.keepTop ?? 150;
+  const qualityMinCoveragePct = options.qualityMinCoveragePct ?? 60;
+  const qualityMinScore = options.qualityMinScore ?? 60;
+
+  let bulkGoal = BULK_GOAL[cap] ?? 22000;
+  if (cap === 2500 && cupKey === 'premier') bulkGoal = 33000;
+
+  const totalCombos = n >= 3 ? (n * (n - 1) * (n - 2)) / 6 : 0;
+  const top: EvaluatedTeamTriple[] = [];
+  const topQuality: EvaluatedTeamTriple[] = [];
+  if (n < 3 || nOpp === 0) {
+    return {
+      top,
+      topQuality,
+      stats: {
+        eligible_specimens: n,
+        combinations_considered: totalCombos,
+        combinations_evaluated: 0,
+        combinations_skipped: 0,
+        skipped_reasons: [],
+        role_arrangements_evaluated: 0,
+      },
+    };
+  }
+
+  const weights = Float64Array.from(pre.metaWeights);
+  let weightSum = 0;
+  for (let o = 0; o < nOpp; o++) weightSum += weights[o];
+  if (!(weightSum > 0)) weightSum = 1;
+  const qRows = pre.oppRatings.map((row) =>
+    Float64Array.from(row, (r) => Math.max(0, Math.min(1, (500 - r) / 500))),
+  );
+  const rd = buildFastRoleData(pre);
+  const perms: [number, number, number][] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+  ];
+  const idx3: [number, number, number] = [0, 0, 0];
+
+  let skippedSameSpecies = 0;
+  let evaluated = 0;
+  for (let i = 0; i < n - 2; i++) {
+    const dexI = memberDex[i];
+    const ri = pre.oppRatings[i];
+    const qi = qRows[i];
+    const bi = pre.bulks[i];
+    const si = pre.safeties[i];
+    const ci = pre.consistencies[i];
+    for (let j = i + 1; j < n - 1; j++) {
+      if (memberDex[j] === dexI) {
+        skippedSameSpecies += n - j - 1;
+        continue;
+      }
+      const dexJ = memberDex[j];
+      const rj = pre.oppRatings[j];
+      const qj = qRows[j];
+      const bj = pre.bulks[j];
+      const sj = pre.safeties[j];
+      const cj = pre.consistencies[j];
+      for (let k = j + 1; k < n; k++) {
+        if (memberDex[k] === dexI || memberDex[k] === dexJ) {
+          skippedSameSpecies++;
+          continue;
+        }
+        const rk = pre.oppRatings[k];
+        const qk = qRows[k];
+
+        let weightedQuality = 0;
+        let sharedWeightedSeverity = 0;
+        for (let o = 0; o < nOpp; o++) {
+          let q1 = qi[o];
+          let q2 = qj[o];
+          let q3 = qk[o];
+          if (q2 > q1) {
+            const tmp = q1;
+            q1 = q2;
+            q2 = tmp;
+          }
+          if (q3 > q2) {
+            const tmp = q2;
+            q2 = q3;
+            q3 = tmp;
+          }
+          if (q2 > q1) {
+            const tmp = q1;
+            q1 = q2;
+            q2 = tmp;
+          }
+          let teamQuality = q1 + 0.2 * q2 + 0.1 * q3;
+          if (teamQuality > 1) teamQuality = 1;
+          const w = weights[o];
+          weightedQuality += w * teamQuality;
+          const a = ri[o];
+          const b = rj[o];
+          const c = rk[o];
+          if (a > 500 && b > 500 && c > 500) {
+            const avgOpp = (a + b + c) / 3;
+            let severity = (avgOpp - 400) / 500;
+            if (severity < 0.25) severity = 0.25;
+            if (severity > 1) severity = 1;
+            sharedWeightedSeverity += w * severity;
+          }
+        }
+
+        const coveragePct = Math.round(Math.max(0, Math.min(100, (weightedQuality / weightSum) * 100)) * 10) / 10;
+        const sharedWeaknessPenalty = Math.min(
+          25,
+          Math.round((sharedWeightedSeverity / weightSum) * 30 * 10) / 10,
+        );
+        const avgBulk = (bi + bj + pre.bulks[k]) / 3;
+        const avgSafety = (si + sj + pre.safeties[k]) / 3;
+        const avgConsistency = (ci + cj + pre.consistencies[k]) / 3;
+        const covRatio = Math.max(0, Math.min(1.05, coveragePct / 100));
+        const bulkRatio = Math.max(0, Math.min(1.05, avgBulk / bulkGoal));
+        const safetyRatio = Math.max(0, Math.min(1.05, avgSafety / 98));
+        const consRatio = Math.max(0, Math.min(1.05, avgConsistency / 98));
+        const baseScore = Math.min(100, (covRatio * 0.4 + bulkRatio * 0.2 + safetyRatio * 0.2 + consRatio * 0.2) * 100);
+        const score = Math.max(0, Math.round((baseScore - sharedWeaknessPenalty) * 10) / 10);
+
+        idx3[0] = i;
+        idx3[1] = j;
+        idx3[2] = k;
+        let bestRoleTotal = -1e18;
+        let bestPerm: [number, number, number] = [0, 1, 2];
+        for (const perm of perms) {
+          const l = idx3[perm[0]];
+          const s = idx3[perm[1]];
+          const c = idx3[perm[2]];
+          const leadScore = rd.leadScore[l];
+          const count = rd.countersCount[l];
+          const swapScore = 0.65 * rd.switchBase[s] + 0.35 * (50 + 50 * rd.swapVsCounters[l * n + s]);
+          const closerScore = 0.55 * rd.win0[c] + 0.45 * (50 + 50 * rd.topPerf[c]);
+          const covered = popcount32(rd.countersMask[l] & (rd.beatMask[s] | rd.beatMask[c]));
+          const protection = count > 0 ? covered / count : 1;
+          const total = 0.32 * leadScore + 0.34 * swapScore + 0.24 * closerScore + 0.1 * protection * 100;
+          if (total > bestRoleTotal + 1e-9) {
+            bestRoleTotal = total;
+            bestPerm = perm;
+          }
+        }
+
+        evaluated++;
+        const quality = coveragePct >= qualityMinCoveragePct && score >= qualityMinScore;
+        const mightEnterTop = top.length < keepTop || score > top[top.length - 1].score;
+        const mightEnterQuality = quality && (topQuality.length < keepTop || score > topQuality[topQuality.length - 1].score);
+        if (mightEnterTop || mightEnterQuality) {
+          const item: EvaluatedTeamTriple = {
+            i,
+            j,
+            k,
+            score,
+            coveragePct,
+            roleTotal: Math.round(bestRoleTotal * 100) / 100,
+            bestRolePerm: bestPerm,
+          };
+          if (mightEnterTop) insertTopTriple(top, item, keepTop);
+          if (mightEnterQuality) insertTopTriple(topQuality, item, keepTop);
+        }
+      }
+    }
+  }
+
+  return {
+    top,
+    topQuality,
+    stats: {
+      eligible_specimens: n,
+      combinations_considered: totalCombos,
+      combinations_evaluated: evaluated,
+      combinations_skipped: skippedSameSpecies,
+      skipped_reasons:
+        skippedSameSpecies > 0
+          ? [{ reason: 'not viable: two or three Pokémon share the same species/dex', count: skippedSameSpecies }]
+          : [],
+      role_arrangements_evaluated: evaluated * 6,
+    },
   };
 }
 
@@ -1193,6 +2488,122 @@ export function evaluatePvPokeTeamOverview(
     cap,
     typeof capOrCup === 'string' ? capOrCup : undefined,
   );
+}
+
+export interface TeamRoleAssignment {
+  uid: string;
+  name: string;
+  role: 'lead' | 'safe_swap' | 'closer';
+  switch_win_rate: number;
+  role_reason: string;
+  score: number;
+}
+
+/** Evaluate all six role orders for the selected team using top-ranked meta leads, safe-switch results and closing results. */
+export function assignTeamRoles(
+  indices: number[],
+  members: Combatant[],
+  pre: PvPokeTeamPrecomputed,
+  memberMetrics?: Map<string, { win0: number; win1: number; winSwitch: number }>,
+): { orderedPositions: number[]; assignments: TeamRoleAssignment[] } {
+  if (indices.length !== 3) {
+    return {
+      orderedPositions: indices.map((_, i) => i),
+      assignments: members.map((m, i) => ({
+        uid: m.uid,
+        name: m.name,
+        role: i === 0 ? 'lead' : i === 1 ? 'safe_swap' : 'closer',
+        switch_win_rate: memberMetrics?.get(m.uid)?.winSwitch ?? 0,
+        role_reason: 'Not enough members for six-order role evaluation.',
+        score: 0,
+      })),
+    };
+  }
+  const allOpps = pre.metaPool.map((_, o) => o);
+  const topMeta = [...allOpps]
+    .sort((a, b) => {
+      const ra = pre.metaRanks[a] ?? 999;
+      const rb = pre.metaRanks[b] ?? 999;
+      return ra - rb || (pre.metaWeights[b] ?? 0) - (pre.metaWeights[a] ?? 0) || a - b;
+    })
+    .slice(0, 15);
+  const rankedLeads = allOpps
+    .filter((o) => (pre.metaRanks[o] ?? 999) <= 10)
+    .sort((a, b) => (pre.metaRanks[a] ?? 999) - (pre.metaRanks[b] ?? 999))
+    .slice(0, 10);
+  const leadOpps = rankedLeads.length > 0 ? rankedLeads : topMeta.slice(0, 10);
+  const oppRating = (memberPos: number, o: number) => pre.oppRatings[indices[memberPos]][o] ?? 500;
+  const perf = (memberPos: number, o: number) => Math.max(-1, Math.min(1, (500 - oppRating(memberPos, o)) / 500));
+  const avgPerf = (memberPos: number, list: number[]) =>
+    list.length > 0 ? list.reduce((s, o) => s + perf(memberPos, o), 0) / list.length : 0;
+
+  const perms: [number, number, number][] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+  ];
+  let best: {
+    perm: [number, number, number];
+    total: number;
+    leadScore: number;
+    swapScore: number;
+    closerScore: number;
+    switchBase: number;
+    win0: number;
+    counters: number[];
+    covered: number;
+  } | null = null;
+
+  for (const perm of perms) {
+    const [leadPos, swapPos, closerPos] = perm;
+    const leadScore = 50 + 50 * avgPerf(leadPos, leadOpps);
+    const counters = topMeta.filter((o) => oppRating(leadPos, o) > 500);
+    const swapVsCounters = avgPerf(swapPos, counters);
+    const covered = counters.filter(
+      (o) => oppRating(swapPos, o) < 500 || oppRating(closerPos, o) < 500,
+    ).length;
+    const protection = counters.length > 0 ? covered / counters.length : 1;
+    const metrics = memberMetrics?.get(members[swapPos].uid);
+    const switchBase = metrics?.winSwitch ?? 50 + 50 * avgPerf(swapPos, topMeta);
+    const swapScore = 0.65 * switchBase + 0.35 * (50 + 50 * swapVsCounters);
+    const closerMetrics = memberMetrics?.get(members[closerPos].uid);
+    const win0 = closerMetrics?.win0 ?? 50 + 50 * avgPerf(closerPos, topMeta);
+    const closerScore = 0.55 * win0 + 0.45 * (50 + 50 * avgPerf(closerPos, topMeta));
+    const total = 0.32 * leadScore + 0.34 * swapScore + 0.24 * closerScore + 0.1 * protection * 100;
+    if (!best || total > best.total + 1e-9) {
+      best = { perm, total, leadScore, swapScore, closerScore, switchBase, win0, counters, covered };
+    }
+  }
+
+  const b = best!;
+  const [leadPos, swapPos, closerPos] = b.perm;
+  const mk = (pos: number, role: TeamRoleAssignment['role'], score: number, reason: string): TeamRoleAssignment => ({
+    uid: members[pos].uid,
+    name: members[pos].name,
+    role,
+    switch_win_rate: Math.round((memberMetrics?.get(members[pos].uid)?.winSwitch ?? b.switchBase) * 10) / 10,
+    role_reason: reason,
+    score: Math.round(score * 10) / 10,
+  });
+  const assignments = [
+    mk(leadPos, 'lead', b.leadScore, `Lead: ${Math.round(b.leadScore)}/100 vs top ${leadOpps.length} ranked meta threats`),
+    mk(
+      swapPos,
+      'safe_swap',
+      b.swapScore,
+      `Safe switch: ${Math.round(b.switchBase)}% switch score${b.counters.length ? `, covers ${b.covered}/${b.counters.length} lead counters` : ', no top lead counters found'}`,
+    ),
+    mk(
+      closerPos,
+      'closer',
+      b.closerScore,
+      `Closer: ${Math.round(b.win0)}% 0-shield score across the ${pre.metaPool.length}-opponent unique base-species coverage pool`,
+    ),
+  ];
+  return { orderedPositions: [leadPos, swapPos, closerPos], assignments };
 }
 
 // ============================================================
@@ -1302,6 +2713,10 @@ export function auditSavedBattleParties(
     let battleGrade: string | undefined;
     let battleScore: number | undefined;
     let threatScore: number | undefined;
+    let weightedQualityPct: number | undefined;
+    let weightedQualityGrade: string | undefined;
+    let metaCoveragePct: number | undefined;
+    let weightedMetaCoveragePct: number | undefined;
     let pvpokeGrades: SavedPartyAudit['pvpoke_grades'] | undefined;
     let holes: string[] | undefined;
     let benchUpgrade: SavedPartyAudit['bench_upgrade'] = null;
@@ -1321,9 +2736,14 @@ export function auditSavedBattleParties(
       battleWinRate = cov.win1v1;
       holes = pvOverview.topThreats.length > 0 ? pvOverview.topThreats.slice(0, 6).map((t) => t.name) : cov.holes;
       threatScore = pvOverview.threatScore;
+      weightedQualityPct = pvOverview.weightedMatchupQualityPct;
+      weightedQualityGrade = pvOverview.weightedMatchupQualityGrade;
+      metaCoveragePct = pvOverview.metaCoveragePct;
+      weightedMetaCoveragePct = pvOverview.weightedMetaCoveragePct;
       battleScore = Math.round(pvOverview.score * 10) / 10;
       pvpokeGrades = {
         coverage: pvOverview.coverageGrade,
+        weighted_matchup_quality: pvOverview.weightedMatchupQualityGrade,
         bulk: pvOverview.bulkGrade,
         safety: pvOverview.safetyGrade,
         consistency: pvOverview.consistencyGrade,
@@ -1400,7 +2820,7 @@ export function auditSavedBattleParties(
                 reason:
                   scoreGain >= 2.0 || gradeImproved
                     ? `PvPoke grade ${pvOverview.grade} → ${simOverview.grade} (${Math.round(pvOverview.score)} → ${Math.round(simOverview.score)} score${threatDrop > 0 ? `, -${threatDrop} threat` : ''}, ${cov.win1v1}% → ${sim.win1v1}% 1v1)`
-                    : `Boosts 1v1 meta coverage from ${cov.win1v1}% → ${sim.win1v1}%`,
+                    : `Boosts individual 1v1 win rate against the meta pool from ${cov.win1v1}% → ${sim.win1v1}%`,
               };
             }
           }
@@ -1457,6 +2877,10 @@ export function auditSavedBattleParties(
       battle_grade: battleGrade,
       battle_score: battleScore,
       threat_score: threatScore,
+      weighted_matchup_quality_pct: weightedQualityPct,
+      weighted_matchup_quality_grade: weightedQualityGrade,
+      meta_coverage_pct: metaCoveragePct,
+      weighted_meta_coverage_pct: weightedMetaCoveragePct,
       pvpoke_grades: pvpokeGrades,
       holes,
       bench_upgrade: benchUpgrade,

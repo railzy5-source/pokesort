@@ -39,6 +39,7 @@ import type {
   PvPokeSpecies,
   RemoteGameData,
   SizeTableRecord,
+  ThreatWeightInfo,
   VerdictType,
 } from './types';
 
@@ -915,6 +916,9 @@ export class Dex {
   threats = new Map<number | string, [string, number, Set<string>][]>();
   matchupSource = new Map<number | string, string>();
   spreadCache = new Map<string, SpreadTable | null>();
+  private battleflowUsage?: Record<string, Record<string, number>>;
+  private battleflowUsageSource?: string;
+  private threatWeightCache = new Map<number | string, ThreatWeightInfo>();
 
   raidRankings = new Map<string, [string, number][]>();
   /** Set to "pokebattler" when live PB points are loaded into raidRankings. */
@@ -957,6 +961,8 @@ export class Dex {
     this.cfg = cfg;
     this.moveIdsTrusted = !/offline/i.test(data.sourceLabel || '');
     this.pve = pve;
+    this.battleflowUsage = cfg.pvp_teams?.battleflow_usage || data.battleflowUsage;
+    this.battleflowUsageSource = cfg.pvp_teams?.battleflow_usage_source || data.battleflowUsageSource;
 
     for (const sp of data.gm.pokemon || []) {
       this.byId.set(sp.speciesId, sp);
@@ -1155,6 +1161,66 @@ export class Dex {
       this.threats.set(key, []);
       this.matchupSource.set(key, 'unavailable');
     }
+  }
+
+  /** Weighted meta information. Real BattleFlow usage is used only when supplied; otherwise PvPoke rank order is used and labelled as an estimate. */
+  getThreatWeights(key: number | string): ThreatWeightInfo {
+    const cached = this.threatWeightCache.get(key);
+    if (cached) return cached;
+    const sidRanks = new Map<string, number>();
+    const rawThreats = this.threats.get(key) || [];
+    rawThreats.forEach(([sid, rank], i) => {
+      if (!sidRanks.has(sid)) sidRanks.set(sid, rank || i + 1);
+    });
+    const rankingRows: [string, number][] =
+      typeof key === 'number'
+        ? this.pvpRows.get(key) || []
+        : Array.from(this.cupPos.get(key)?.entries() || []).map(([sid, info]) => [sid, info[0]] as [string, number]);
+    rankingRows.forEach(([sid, rank], i) => {
+      if (!sidRanks.has(sid)) sidRanks.set(sid, rank || i + 1);
+    });
+
+    const weightsBySid = new Map<string, number>();
+    const supplied = this.battleflowUsage?.[String(key)];
+    let actualUsage = false;
+    let source = rawThreats.length > 0 ? 'PvPoke meta group order' : 'PvPoke ranking order';
+    let note =
+      'BattleFlow usage data not supplied. Weights estimate threat frequency from PvPoke ranking order and are not actual usage.';
+
+    if (supplied && Object.keys(supplied).length > 0) {
+      const lookup = new Map<string, number>();
+      for (const [sid, value] of Object.entries(supplied)) {
+        const n = Number(value);
+        if (Number.isFinite(n) && n >= 0) lookup.set(String(sid).toLowerCase(), n);
+      }
+      const raw = new Map<string, number>();
+      let maxVal = 0;
+      for (const sid of sidRanks.keys()) {
+        const low = sid.toLowerCase();
+        const base = low.replace(/_shadow$/, '');
+        const val = lookup.get(low) ?? lookup.get(base) ?? 0;
+        if (val > 0) {
+          raw.set(sid, val);
+          maxVal = Math.max(maxVal, val);
+        }
+      }
+      if (raw.size > 0 && maxVal > 0) {
+        for (const [sid, val] of raw.entries()) weightsBySid.set(sid, val / maxVal);
+        actualUsage = true;
+        source = this.battleflowUsageSource || 'BattleFlow usage data (supplied)';
+        note = 'Weights use supplied BattleFlow usage values. Actual usage is kept separate from PvPoke ranking order.';
+      }
+    }
+
+    if (weightsBySid.size === 0) {
+      for (const [sid, rank] of sidRanks.entries()) {
+        weightsBySid.set(sid, Math.pow(0.96, Math.max(0, rank - 1)));
+      }
+    }
+
+    const info: ThreatWeightInfo = { weightsBySid, source, note, actualUsage };
+    this.threatWeightCache.set(key, info);
+    return info;
   }
 
   private buildTypeRankings(

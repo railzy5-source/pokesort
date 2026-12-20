@@ -286,6 +286,9 @@ export interface PogoConfig {
       grades: Record<string, number>;
       note: string;
     };
+    /** Optional real BattleFlow usage data, keyed by format ('1500' or cup key), then speciesId -> usage value. */
+    battleflow_usage?: Record<string, Record<string, number>>;
+    battleflow_usage_source?: string;
   };
   power_up_priority: {
     iv_rank_cutoff: number;
@@ -437,6 +440,9 @@ export interface RemoteGameData {
   cupGroups: Record<string, PvPokeRankingEntry[]>;
   /** Cups whose PvPoke ranking file failed to load (404 / network error / empty), keyed by cup key. */
   cupRankingMissing?: Record<string, string>;
+  /** Optional real BattleFlow usage data, keyed by format ('1500' or cup key), then speciesId -> usage value. */
+  battleflowUsage?: Record<string, Record<string, number>>;
+  battleflowUsageSource?: string;
   pveMoves: Record<string, PveMoveRecord>;
   pveOk: boolean;
   /** Real evolution candy costs + requirements from the game master, keyed 'from|to'. Missing = use the built-in table. */
@@ -819,6 +825,86 @@ export interface ReportMon {
   offline_transfer_blocked?: boolean;
 }
 
+export type MatchupBand = 'comfortable_win' | 'close_win' | 'tie' | 'close_loss' | 'heavy_loss';
+
+export interface TeamAnswerMember {
+  uid: string;
+  name: string;
+  opponent_rating: number;
+  winner: 'member' | 'opponent' | 'tie';
+  band: MatchupBand;
+}
+
+export interface TeamAnswerRow {
+  name: string;
+  sid: string;
+  rank: number;
+  weight: number;
+  /** Number of members that win. Ties and losses are not wins. */
+  answers: number;
+  /** Number of tied member matchups. */
+  ties: number;
+  /** Number of losing member matchups. */
+  losses: number;
+  coverage: 'excellent' | 'good' | 'fragile' | 'uncovered';
+  members: TeamAnswerMember[];
+}
+
+export interface TeamSharedWeakness {
+  name: string;
+  sid: string;
+  rank: number;
+  weight: number;
+  members: TeamAnswerMember[];
+}
+
+export interface ThreatWeightInfo {
+  weightsBySid: Map<string, number>;
+  source: string;
+  note: string;
+  actualUsage: boolean;
+}
+
+export interface TeamMoveSource {
+  slot: 'fast' | 'charged' | 'charged2';
+  move: string;
+  move_id?: string;
+  source: 'owned' | 'regular_tm' | 'elite_tm' | 'after_evolution' | 'unknown';
+  elite?: boolean;
+}
+
+export interface TeamMovePlan {
+  fast: string;
+  charged: string[];
+  moveset: string;
+  move_ids: { fastMoveId?: string; charged1Id?: string; charged2Id?: string };
+  sources: TeamMoveSource[];
+  needs_tm: string[];
+  needs_elite_tm: string[];
+  elite_upgrades: string[];
+  needs_second_move: boolean;
+  evolve_first: boolean;
+  unknown: boolean;
+  notes: string[];
+}
+
+export interface TeamCostSummary {
+  stardust: number;
+  candy: number;
+  xl_candy: number;
+  second_move_dust: number;
+  second_move_candy: number;
+  fast_tm: number;
+  charged_tm: number;
+  elite_fast_tm: number;
+  elite_charged_tm: number;
+  unknown_costs: string[];
+  estimated: string[];
+  fully_known: boolean;
+  allocation_status?: 'READY' | 'CHECK' | 'BLOCKED' | 'NOT_AFFORDABLE';
+  blockers?: string[];
+}
+
 export interface TeamMemberReport {
   id: string;
   name: string;
@@ -835,6 +921,11 @@ export interface TeamMemberReport {
   roles: Record<string, number>;
   battle_role?: 'lead' | 'safe_swap' | 'closer';
   switch_win_rate?: number;
+  role_reason?: string;
+  recommended_moveset?: string;
+  move_plan?: TeamMovePlan;
+  team_cost?: TeamCostSummary;
+  elite_tm_required?: boolean;
 }
 
 export interface TeamCohesionHole {
@@ -848,8 +939,29 @@ export interface TeamCohesionHole {
 export interface TeamCohesion {
   score: number;
   grade: string;
+  /** Raw team quality score before diversity penalty. */
+  raw_score?: number;
+  /** Penalty for sharing members with earlier recommendations. */
+  diversity_penalty?: number;
+  /** True when Weighted Matchup Quality and score meet the minimum recommendation threshold. */
+  quality_threshold_met?: boolean;
+  /** Legacy alias for weighted_matchup_quality_pct. */
   coverage_pct: number;
+  /** Legacy alias for weighted_matchup_quality_pct. */
   coverage_known_pct: number;
+  /** Weighted Matchup Quality percentage from 1-shield win margins. Formula unchanged. */
+  weighted_matchup_quality_pct?: number;
+  weighted_matchup_quality_grade?: string;
+  weighted_matchup_quality_note?: string;
+  /** Meta Coverage: percentage of unique-base opponents with at least one 1-shield member win. */
+  meta_coverage_pct?: number;
+  meta_coverage_weighted_pct?: number;
+  meta_coverage_answered?: number;
+  meta_coverage_total?: number;
+  meta_coverage_unanswered?: number;
+  meta_coverage_by_answers?: { one: number; two: number; three: number };
+  /** Legacy aliases for weighted matchup quality and related fields. */
+  weighted_coverage_pct?: number;
   covered: number;
   known: number;
   unknown: number;
@@ -865,12 +977,18 @@ export interface TeamCohesion {
   sweep: string[];
   coverage_note?: string;
   archetype?: string;
+  archetype_code?: 'AAA' | 'ABB' | 'ABC';
+  archetype_reasons?: string[];
   battle_win_0v0?: number;
   battle_win_1v1?: number;
   battle_win_2v2?: number;
+  shield_coverage_note?: string;
+  battle_pool_size?: number;
   threat_score?: number;
   pvpoke_grades?: {
+    /** Legacy key; same value as weighted_matchup_quality. */
     coverage: string;
+    weighted_matchup_quality?: string;
     bulk: string;
     safety: string;
     consistency: string;
@@ -878,6 +996,75 @@ export interface TeamCohesion {
   safety_score?: number;
   consistency_score?: number;
   avg_bulk?: number;
+  answer_rows?: TeamAnswerRow[];
+  answer_counts?: {
+    excellent: number;
+    good: number;
+    fragile: number;
+    uncovered: number;
+    tie_matchups?: number;
+    tie_rows?: number;
+  };
+  shared_weaknesses?: TeamSharedWeakness[];
+  matchup_bands?: Record<MatchupBand, number>;
+  shared_weakness_penalty?: number;
+  meta_weight_source?: string;
+  meta_weight_note?: string;
+  meta_weight_actual_usage?: boolean;
+  recommendation_tags?: string[];
+  why_it_works?: string[];
+  main_threats?: string[];
+  elite_tm_required?: boolean;
+  elite_tm_moves?: string[];
+  team_cost?: TeamCostSummary;
+}
+
+export interface CandidateDiagnosticEntry {
+  id: string;
+  name: string;
+  species: string;
+  shadow: boolean;
+  cp: number;
+  iv: string;
+  level: number;
+  verdict: string;
+  /** True when the specimen passes the cup rule checks (CP cap, allowed types, bans, theme, Mega rule). */
+  cup_eligible: boolean;
+  cup_rule_reason: string;
+  /** True when the specimen passed all candidate filters and is in the top candidate pool. */
+  in_candidate_pool: boolean;
+  /** True when this specimen is included in evaluated team combinations. */
+  in_team_evaluation: boolean;
+  pool_rank?: number;
+  dedup_rank?: number;
+  combination_count?: number;
+  target_species?: string;
+  species_rank?: number;
+  iv_rank?: number;
+  composite?: number;
+  exclusion_stage: 'included' | 'species_data' | 'out_of_play' | 'cup_rules' | 'no_ranking_entry' | 'entry_ineligible';
+  reason: string;
+}
+
+export interface CandidatePoolDiagnostic {
+  inventory_total: number;
+  cup_eligible_count: number;
+  qualified_count: number;
+  pool_size: number;
+  entries: CandidateDiagnosticEntry[];
+}
+
+export interface TeamSearchDiagnostics {
+  eligible_specimens: number;
+  combinations_considered: number;
+  combinations_evaluated: number;
+  combinations_skipped: number;
+  skipped_reasons: { reason: string; count: number }[];
+  role_arrangements_evaluated: number;
+  best_performance_score?: number;
+  /** Legacy alias for best_performance_weighted_matchup_quality_pct. */
+  best_performance_coverage_pct?: number;
+  best_performance_weighted_matchup_quality_pct?: number;
 }
 
 export interface LeagueTeamsBlock {
@@ -886,12 +1073,24 @@ export interface LeagueTeamsBlock {
   teams: {
     n: number;
     members: TeamMemberReport[];
+    /** Final score after diversity penalty. The grade uses this value. */
     score: number;
+    /** Raw team score before diversity penalty. */
+    raw_score?: number;
+    diversity_penalty?: number;
     cohesion: TeamCohesion | null;
+    recommendation_tags?: string[];
   }[];
   threats: unknown[];
   threat_source: string;
   threat_note: string;
+  meta_weight_source?: string;
+  meta_weight_note?: string;
+  meta_weight_actual_usage?: boolean;
+  meta_pool_size?: number;
+  recommendation_notes?: string[];
+  candidate_diagnostics?: CandidatePoolDiagnostic;
+  search_diagnostics?: TeamSearchDiagnostics;
 }
 
 export interface RaidTeamEntry {
@@ -1656,8 +1855,13 @@ export interface SavedPartyAudit {
   battle_grade?: string;
   battle_score?: number;
   threat_score?: number;
+  weighted_matchup_quality_pct?: number;
+  weighted_matchup_quality_grade?: string;
+  meta_coverage_pct?: number;
+  weighted_meta_coverage_pct?: number;
   pvpoke_grades?: {
     coverage: string;
+    weighted_matchup_quality?: string;
     bulk: string;
     safety: string;
     consistency: string;
@@ -2053,6 +2257,10 @@ export interface ReportJson {
         best_grade: string;
         threat_source: string;
         threat_note: string;
+        meta_pool_size?: number;
+        recommendation_notes?: string[];
+        candidate_diagnostics?: CandidatePoolDiagnostic;
+        search_diagnostics?: TeamSearchDiagnostics;
         builds: {
           id: string;
           species: string;

@@ -1115,9 +1115,6 @@ export function classifyMons(
             if (m.level > targetLv + 0.01) {
               eligible = false;
               ineligibleReason = `already L${m.level} > target L${targetLv}`;
-            } else if (ivRankNum > maxPvpIvRank) {
-              eligible = false;
-              ineligibleReason = `IV rank #${ivRankNum} > #${maxPvpIvRank}`;
             }
           }
         }
@@ -1200,23 +1197,56 @@ export function classifyMons(
         if (!sp) continue;
 
         let eligible = m.cp <= cap;
+        let ineligibleReason = '';
         let targetLv = 40;
         let targetCp = cap;
         const ivR = dex.ivRank(d, cap, m.a, m.d, m.s);
         const ivRankNum = ivR ? ivR[0] : 4096;
-        if (eligible) {
+        if (!eligible) {
+          ineligibleReason = `CP ${m.cp} already over ${cap}`;
+        } else {
           const bestLvl = bestPvpLevel(sp.baseStats, cap, m.a, m.d, m.s);
-          if (!bestLvl || m.level > bestLvl[0] + 0.01) {
+          if (!bestLvl) {
             eligible = false;
+            ineligibleReason = `cannot fit under ${cap} CP`;
+          } else if (m.level > bestLvl[0] + 0.01) {
+            eligible = false;
+            ineligibleReason = `already L${m.level} > target L${bestLvl[0]}`;
           } else {
             targetLv = bestLvl[0];
             targetCp = bestLvl[1];
-            if (ivRankNum > maxPvpIvRank) {
-              eligible = false;
-            }
+            // IV rank is a scoring input, not an eligibility gate.
           }
         }
-        const composite = Math.round((spRank + ivRankNum * 0.25) * 10) / 10;
+        const cupMoveset = (cupMetaMap?.get(targetCupSid)?.moveset || []).slice(0, 3);
+        const eliteMoveSet = new Set(allEliteMoveIds(sp));
+        const fastSet = new Set((sp.fastMoves || []).map((x) => String(x).toUpperCase()));
+        const knownSet = dex.pve.ok
+          ? new Set(currentMoves(dex.pve, m).map((mv) => mv.name.toLowerCase()))
+          : new Set<string>();
+        let moveAdj = 0;
+        if (cupMoveset.length > 0) {
+          let allKnown = dex.pve.ok && (cupMoveset.length < 3 || m.has_third_move);
+          for (const mvId of cupMoveset) {
+            const upId = String(mvId).toUpperCase();
+            const hasMove = knownSet.has(moveLabel(mvId).toLowerCase());
+            const isElite = eliteMoveSet.has(upId);
+            if (!hasMove) allKnown = false;
+            if (isElite) {
+              if (hasMove) moveAdj -= 3.5;
+              else {
+                const isFast = fastSet.has(upId);
+                const avail = isFast ? pvpBag?.eliteFast : pvpBag?.eliteCharged;
+                if (avail === 0) moveAdj += 5.5;
+              }
+            }
+          }
+          if (allKnown) moveAdj -= 2.0;
+        }
+        const needsEvo = d !== m.species.speciesId;
+        if (needsEvo) moveAdj += 1.0;
+        else if (targetCp > 0 && m.cp >= targetCp * 0.88) moveAdj -= 1.5;
+        const composite = Math.round((spRank + ivRankNum * 0.25 + moveAdj) * 10) / 10;
         const entry: PvpEntry = {
           cap,
           league: cupSpec.title || cupName,
@@ -1231,6 +1261,8 @@ export function classifyMons(
           target_cp: targetCp,
           eligible,
           maybe_eligible: eligible,
+          ineligible_reason: ineligibleReason || undefined,
+          move_score_adj: Math.round(moveAdj * 10) / 10,
         };
         if (
           !bestEntry ||

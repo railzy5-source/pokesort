@@ -1,4 +1,4 @@
-import { buildRowCosts } from './costTables';
+import { buildRowCosts, secondMoveCost } from './costTables';
 import { isOfflineFallbackSource } from './offlineFallback';
 import { CPM } from './cpmTable';
 import { maxWeightAssignment } from './assignment';
@@ -37,13 +37,17 @@ import {
 } from './raidMoveEval';
 import { specimenPbScore, topRankingScore } from './pokebattlerRankings';
 import {
+  assignTeamRoles,
   auditSavedBattleParties,
   buildCombatant,
   type Combatant,
+  evaluateAllTeamTriples,
   evaluatePvPokeTeamOverview,
+  type EvaluatedTeamTriple,
   precomputePvPokeCandidateMatrix,
   pvpokeLetterGrade,
   type PvPokeTeamOverview,
+  type PvPokeTeamPrecomputed,
   scorePrecomputedTriplePvPoke,
   scoreTeamBattleCoverage,
 } from './battleSim';
@@ -73,7 +77,8 @@ import {
   buildXpLevelPlan,
 } from './accountHub';
 import { buildCuratedMegaStatus, type CuratedMegaTypeRow } from './megaCurated';
-import { buildCupReport } from './cupEligibility';
+import { buildCupReport, evaluateCupCandidate } from './cupEligibility';
+import { CUP_DEFINITIONS, resolveCupBannedSpecies } from './cupDefinitions';
 import {
   allEliteMoveIds,
   canJoinMaxBattle,
@@ -103,12 +108,15 @@ import type {
   BriefingEventItem,
   BuddyTrackerData,
   CupDef,
+  CurrentMoveInfo,
   EliteTmRoiItem,
   EvolveItem,
   GradeComponent,
   HoldBucket,
   LastLookItem,
   LeagueTeamsBlock,
+  CandidateDiagnosticEntry,
+  CandidatePoolDiagnostic,
   LevelTheseItem,
   MaxTeamTypeBlock,
   MegaBoostEntry,
@@ -121,15 +129,22 @@ import type {
   RaidTeamTypeBlock,
   RawPokemon,
   RemoteGameData,
+  TeamSearchDiagnostics,
   ReportJson,
   ReportMon,
   ReviewTriageItem,
   SafeTransferBatch,
   ShowcaseRow,
+  TeamAnswerRow,
   TeamCohesion,
   TeamCohesionHole,
+  TeamCostSummary,
   TeamMemberReport,
+  TeamMovePlan,
+  TeamMoveSource,
+  TeamSharedWeakness,
   TransferGroup,
+  VerdictType,
   WishlistCopyBrief,
   WishlistRow,
 } from './types';
@@ -142,18 +157,350 @@ function cohesionLetter(score: number): string {
   return pvpokeLetterGrade(score, 100);
 }
 
+const SINGLE_CHARGED_DEX = new Set([132, 201, 202, 235, 360]);
+
+interface MemberCostInternal {
+  summary: TeamCostSummary;
+  bundle: CostBundle;
+  familyKeys: string[];
+}
+
+function buildTeamMovePlan(
+  m: MonModel,
+  e: NonNullable<MonModel['best_pvp']>,
+  dex: Dex,
+  key: number | string,
+  isCup: boolean,
+): TeamMovePlan {
+  const baseSid = e.sid.replace(/_shadow$/, '');
+  const targetSp = dex.byId.get(baseSid) || m.species;
+  const empty = (): TeamMovePlan => ({
+    fast: '',
+    charged: [],
+    moveset: '',
+    move_ids: {},
+    sources: [],
+    needs_tm: [],
+    needs_elite_tm: [],
+    elite_upgrades: [],
+    needs_second_move: false,
+    evolve_first: false,
+    unknown: true,
+    notes: ['Move data unavailable.'],
+  });
+  if (!targetSp) return empty();
+
+  const metaMap = isCup ? dex.cupMeta.get(String(key)) : dex.pvpMeta.get(Number(key));
+  const metaEntry =
+    metaMap?.get(e.sid) ||
+    metaMap?.get(baseSid) ||
+    metaMap?.get(`${baseSid}_shadow`);
+  const desiredIds = (metaEntry?.moveset || [])
+    .slice(0, 3)
+    .map((x) => String(x).toUpperCase())
+    .filter(Boolean);
+  const fastPool = (targetSp.fastMoves || []).map((x) => String(x).toUpperCase());
+  const chargedPool = (targetSp.chargedMoves || []).map((x) => String(x).toUpperCase());
+  const eliteSet = new Set([
+    ...allEliteMoveIds(targetSp),
+    ...allEliteMoveIds(m.species),
+  ]);
+  const preEvo = Boolean(m.species && targetSp.speciesId !== m.species.speciesId);
+  const needsSecond =
+    !m.has_third_move &&
+    !SINGLE_CHARGED_DEX.has(m.dex) &&
+    (chargedPool.length > 1 || desiredIds.length >= 3);
+  const dataKnown = dex.pve.ok;
+  const owned = new Map<string, CurrentMoveInfo>();
+  if (dataKnown) {
+    for (const cm of currentMoves(dex.pve, m)) {
+      owned.set(cm.name.toLowerCase(), cm);
+    }
+  }
+  const usedIds = new Set<string>();
+  const usedNames = new Set<string>();
+  const needsTm: string[] = [];
+  const needsElite: string[] = [];
+  const eliteUpgrades: string[] = [];
+  const notes: string[] = [];
+  const sources: TeamMoveSource[] = [];
+  const picked: { fastMoveId?: string; charged1Id?: string; charged2Id?: string } = {};
+
+  const getMove = (id: string) => dex.moves.get(id) || dex.moves.get(id.toUpperCase());
+  const moveAvailable = (id: string) => getMove(id) !== undefined;
+  const regularCandidates = (pool: string[]) =>
+    pool.filter(
+      (id) =>
+        !eliteSet.has(id) &&
+        id !== 'FRUSTRATION' &&
+        moveAvailable(id) &&
+        !usedIds.has(id),
+    );
+  const bestRegular = (pool: string[], kind: 'fast' | 'charged'): string | null => {
+    const cands = regularCandidates(pool);
+    if (cands.length === 0) return null;
+    let bestId = cands[0];
+    let bestScore = -1;
+    for (const id of cands) {
+      const mv = getMove(id);
+      if (!mv) continue;
+      const sc =
+        kind === 'fast'
+          ? (Number(mv.energyGain ?? 0) / Math.max(1, Number(mv.turns ?? 2))) * 10 + Number(mv.power ?? 0) * 0.05
+          : Number(mv.power ?? 0) / Math.max(1, Math.abs(Number(mv.energy ?? 50)));
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestId = id;
+      }
+    }
+    return bestId;
+  };
+  const ownedFromPool = (pool: string[]) =>
+    pool.find((id) => owned.has(moveLabel(id).toLowerCase()) && !usedIds.has(id)) || null;
+
+  const resolveSlot = (
+    desired: string | undefined,
+    pool: string[],
+    kind: 'fast' | 'charged',
+    slot: 'fast' | 'charged' | 'charged2',
+  ): string | null => {
+    const labelOf = (id: string) => moveLabel(id);
+    const take = (
+      id: string,
+      source: TeamMoveSource['source'],
+      opts: { elite?: boolean; reason?: string } = {},
+    ): string => {
+      usedIds.add(id);
+      usedNames.add(labelOf(id).toLowerCase());
+      sources.push({ slot, move: labelOf(id), move_id: id, source, elite: opts.elite });
+      if (opts.reason) notes.push(opts.reason);
+      return id;
+    };
+    const wanted = desired && moveAvailable(desired) ? desired : undefined;
+    const wantedLabel = wanted ? labelOf(wanted).toLowerCase() : '';
+
+    if (wanted && !preEvo && owned.has(wantedLabel)) {
+      return take(wanted, 'owned', { elite: eliteSet.has(wanted) });
+    }
+    if (!dataKnown && wanted) {
+      return take(wanted, 'unknown');
+    }
+    if (wanted) {
+      if (eliteSet.has(wanted)) {
+        const alt = bestRegular(pool, kind);
+        if (alt) {
+          eliteUpgrades.push(labelOf(wanted));
+          return take(alt, preEvo ? 'after_evolution' : 'regular_tm', {
+            reason: `Meta move ${labelOf(wanted)} requires an Elite TM; simulated with ${labelOf(alt)}.`,
+          });
+        }
+        needsElite.push(labelOf(wanted));
+        return take(wanted, 'elite_tm', { elite: true, reason: `Requires Elite TM: ${labelOf(wanted)}.` });
+      }
+      if (pool.includes(wanted)) {
+        needsTm.push(labelOf(wanted));
+        return take(wanted, preEvo ? 'after_evolution' : 'regular_tm');
+      }
+    }
+    const ownAlt = preEvo ? null : ownedFromPool(pool);
+    if (ownAlt) return take(ownAlt, 'owned', { elite: eliteSet.has(ownAlt) });
+    const regAlt = bestRegular(pool, kind);
+    if (regAlt) {
+      if (!dataKnown) return take(regAlt, 'unknown');
+      needsTm.push(labelOf(regAlt));
+      return take(regAlt, preEvo ? 'after_evolution' : 'regular_tm');
+    }
+    const anyAlt = pool.find(
+      (id) => id !== 'FRUSTRATION' && moveAvailable(id) && !usedIds.has(id),
+    );
+    if (anyAlt) {
+      if (!dataKnown) return take(anyAlt, 'unknown');
+      if (eliteSet.has(anyAlt)) {
+        needsElite.push(labelOf(anyAlt));
+        return take(anyAlt, 'elite_tm', { elite: true, reason: `Requires Elite TM: ${labelOf(anyAlt)}.` });
+      }
+      needsTm.push(labelOf(anyAlt));
+      return take(anyAlt, preEvo ? 'after_evolution' : 'regular_tm');
+    }
+    return null;
+  };
+
+  const fastId = resolveSlot(desiredIds[0], fastPool, 'fast', 'fast');
+  const c1 = resolveSlot(desiredIds[1], chargedPool, 'charged', 'charged');
+  let c2 = resolveSlot(desiredIds[2], chargedPool, 'charged', 'charged2');
+  if (!c2 && needsSecond) c2 = resolveSlot(undefined, chargedPool, 'charged', 'charged2');
+  if (fastId) picked.fastMoveId = fastId;
+  if (c1) picked.charged1Id = c1;
+  if (c2) picked.charged2Id = c2;
+
+  const chargedLabels = [c1, c2].filter((x): x is string => Boolean(x)).map(moveLabel);
+  const fastLabel = fastId ? moveLabel(fastId) : '';
+  const unknown = !dataKnown || !fastId || !c1;
+  const unique = (arr: string[]) => Array.from(new Set(arr));
+  return {
+    fast: fastLabel,
+    charged: chargedLabels,
+    moveset: [fastLabel, ...chargedLabels].filter(Boolean).join(' / '),
+    move_ids: picked,
+    sources,
+    needs_tm: unique(needsTm),
+    needs_elite_tm: unique(needsElite),
+    elite_upgrades: unique(eliteUpgrades),
+    needs_second_move: needsSecond,
+    evolve_first: preEvo,
+    unknown,
+    notes,
+  };
+}
+
+function buildMemberTeamCost(
+  m: MonModel,
+  e: NonNullable<MonModel['best_pvp']>,
+  plan: TeamMovePlan,
+  dex: Dex,
+): MemberCostInternal {
+  const baseSid = e.sid.replace(/_shadow$/, '');
+  const targetSp = dex.byId.get(baseSid) || m.species;
+  const costMon = {
+    ...m,
+    verdict: 'BUILD_PVP' as VerdictType,
+    evolve_to_sid: plan.evolve_first ? baseSid : null,
+    power_up_to: e.target_level > m.level + 0.01 ? e.target_level : null,
+  } as MonModel;
+  const row = buildRowCosts(costMon, dex.byId);
+  const bundle = emptyCost();
+  bundle.stardust = row.dust;
+  bundle.species_candy = row.candy;
+  bundle.species_xl_candy = row.xl;
+  if (row.evolve_estimated) bundle.estimated.push('Evolution Candy cost comes from the built-in table');
+  if (row.evolve_item) bundle.unknown_costs.push(`Evolution item required: ${row.evolve_item}`);
+  let secondMoveDust = 0;
+  let secondMoveCandy = 0;
+  if (plan.needs_second_move && targetSp) {
+    const price = secondMoveCost(targetSp.speciesId, { isShadow: m.is_shadow, isPurified: m.is_purified });
+    if (price) {
+      bundle.stardust += price.dust;
+      bundle.species_candy += price.candy;
+      secondMoveDust = price.dust;
+      secondMoveCandy = price.candy;
+    } else {
+      bundle.unknown_costs.push('Second charged move price (not available)');
+    }
+  }
+  for (const src of plan.sources) {
+    if (src.source === 'regular_tm' || src.source === 'after_evolution') {
+      if (src.slot === 'fast') bundle.fast_tm++;
+      else bundle.charged_tm++;
+    } else if (src.source === 'elite_tm') {
+      if (src.slot === 'fast') bundle.elite_fast_tm++;
+      else bundle.elite_charged_tm++;
+    }
+  }
+  if (bundle.fast_tm + bundle.charged_tm > 0) {
+    bundle.estimated.push('Regular TMs are random re-rolls: more than one may be needed');
+  }
+  if (plan.unknown) bundle.unknown_costs.push('Move ownership or move data unavailable');
+  if (
+    m.is_shadow &&
+    ((m.knows_moves || []).some((x) => Number(x) === 322 || String(x).toUpperCase() === 'FRUSTRATION') ||
+      Number((m.raw as { move2?: number } | undefined)?.move2) === 322)
+  ) {
+    bundle.hard_blockers.push('Knows Frustration (wait for Rocket Takeover)');
+  }
+  const summary: TeamCostSummary = {
+    stardust: bundle.stardust,
+    candy: bundle.species_candy,
+    xl_candy: bundle.species_xl_candy,
+    second_move_dust: secondMoveDust,
+    second_move_candy: secondMoveCandy,
+    fast_tm: bundle.fast_tm,
+    charged_tm: bundle.charged_tm,
+    elite_fast_tm: bundle.elite_fast_tm,
+    elite_charged_tm: bundle.elite_charged_tm,
+    unknown_costs: Array.from(new Set(bundle.unknown_costs)),
+    estimated: Array.from(new Set(bundle.estimated)),
+    fully_known: bundle.unknown_costs.length === 0,
+  };
+  return { summary, bundle, familyKeys: familyKeysFor(m, dex) };
+}
+
+function aggregateTeamCost(items: MemberCostInternal[], ledger?: Ledger): TeamCostSummary {
+  const out: TeamCostSummary = {
+    stardust: 0,
+    candy: 0,
+    xl_candy: 0,
+    second_move_dust: 0,
+    second_move_candy: 0,
+    fast_tm: 0,
+    charged_tm: 0,
+    elite_fast_tm: 0,
+    elite_charged_tm: 0,
+    unknown_costs: [],
+    estimated: [],
+    fully_known: true,
+  };
+  const unknown = new Set<string>();
+  const estimated = new Set<string>();
+  for (const it of items) {
+    const c = it.summary;
+    out.stardust += c.stardust;
+    out.candy += c.candy;
+    out.xl_candy += c.xl_candy;
+    out.second_move_dust += c.second_move_dust;
+    out.second_move_candy += c.second_move_candy;
+    out.fast_tm += c.fast_tm;
+    out.charged_tm += c.charged_tm;
+    out.elite_fast_tm += c.elite_fast_tm;
+    out.elite_charged_tm += c.elite_charged_tm;
+    for (const u of c.unknown_costs) unknown.add(u);
+    for (const e of c.estimated) estimated.add(e);
+  }
+  out.unknown_costs = Array.from(unknown);
+  out.estimated = Array.from(estimated);
+  out.fully_known = out.unknown_costs.length === 0;
+  if (ledger && items.length > 0) {
+    const results = allocateQueue(
+      items.map((it, i) => ({ id: String(i), cost: it.bundle, familyKeys: it.familyKeys })),
+      ledger,
+      { allowRareCandy: false },
+    );
+    const statuses = results.map((r) => r.status);
+    out.allocation_status = statuses.includes('NOT_AFFORDABLE')
+      ? 'NOT_AFFORDABLE'
+      : statuses.includes('BLOCKED')
+      ? 'BLOCKED'
+      : statuses.includes('CHECK')
+      ? 'CHECK'
+      : 'READY';
+    out.blockers = Array.from(
+      new Set(
+        results.flatMap((r, i) =>
+          r.lines
+            .filter((l) => l.status !== 'ok')
+            .map(
+              (l) =>
+                `${items[i].summary.unknown_costs[0] || `Member ${i + 1}`} ${l.label}: need ${l.need}, have ${
+                  l.have === null ? 'unknown' : l.have
+                }`,
+            ),
+        ),
+      ),
+    ).slice(0, 8);
+  }
+  return out;
+}
+
 function buildTeamCohesionFromPvPoke(
   members: { m: MonModel; e: NonNullable<MonModel['best_pvp']> }[],
   pv: PvPokeTeamOverview,
   threatsTotal: number,
+  rolesByUid?: Record<string, string>,
 ): TeamCohesion {
   const seenTypes = new Set<string>();
   let sharedCount = 0;
   let totalTypeSlots = 0;
-  const roleMap: Record<string, string> = {};
-  const rolePool = ['lead', 'closer', 'switch'];
-  members.forEach((mem, idx) => {
-    roleMap[mem.m.uid] = idx < rolePool.length ? rolePool[idx] : 'flex';
+  const roleMap: Record<string, string> = { ...(rolesByUid || {}) };
+  members.forEach((mem) => {
     for (const t of mem.m.species?.types || []) {
       const tl = t.toLowerCase();
       if (!tl || tl === 'none') continue;
@@ -164,20 +511,30 @@ function buildTeamCohesionFromPvPoke(
   });
   const typeOverlap = totalTypeSlots > 0 ? Math.round((100 * sharedCount) / totalTypeSlots) : 0;
 
-  const holes: TeamCohesionHole[] = pv.topThreats.map((th) => ({
-    name: th.name,
-    victims: th.beats.length,
-    threat_rank: th.rank,
-    beats: th.beats,
-    beaten_by: th.beatenBy,
-  }));
-  const sweep = pv.topThreats
-    .filter((th) => th.beats.length === members.length)
-    .map((th) => th.name);
+  const holes: TeamCohesionHole[] = pv.sharedWeaknesses.map((sw) => {
+    const beatenBy = sw.members.filter((mr) => mr.winner === 'opponent').map((mr) => mr.name);
+    const beats = sw.members.filter((mr) => mr.winner === 'member').map((mr) => mr.name);
+    return {
+      name: sw.name,
+      victims: beatenBy.length,
+      threat_rank: sw.rank,
+      beats,
+      beaten_by: beatenBy,
+    };
+  });
+  const sweep = pv.sharedWeaknesses.map((sw) => sw.name);
+
+  const weightedMatchupQualityPct = pv.weightedMatchupQualityPct ?? pv.coveragePct;
+  const weightedMatchupQualityGrade = pv.weightedMatchupQualityGrade ?? pv.coverageGrade;
+  const metaCoverageNote =
+    `Weighted Matchup Quality ${weightedMatchupQualityPct}% (${weightedMatchupQualityGrade}): this is a weighted win-margin grade, not conventional matchup coverage. ` +
+    `Meta Coverage ${pv.metaCoveragePct}% unweighted / ${pv.weightedMetaCoveragePct}% weighted (${pv.metaCoverageAnswered}/${pv.metaCoverageTotal} opponents have at least one winning 1v1 answer).`;
 
   return {
     score: pv.score,
     grade: pv.grade,
+    raw_score: pv.score,
+    diversity_penalty: 0,
     coverage_pct: pv.coveragePct,
     coverage_known_pct: pv.coveragePct,
     covered: pv.coveragePct,
@@ -191,17 +548,27 @@ function buildTeamCohesionFromPvPoke(
     type_overlap: typeOverlap,
     roles: roleMap,
     parts: {
-      Coverage: Math.round((pv.coveragePct / 100) * 100) / 100,
+      'Weighted Matchup Quality': Math.round((weightedMatchupQualityPct / 100) * 100) / 100,
       Bulk: Math.round((pv.bulkPct / 100) * 100) / 100,
       Safety: Math.round((pv.safetyScore / 98) * 100) / 100,
       Consistency: Math.round((pv.consistencyScore / 98) * 100) / 100,
     },
     holes: holes.slice(0, 8),
     sweep,
-    coverage_note: `PvPoke Threat Score ${pv.threatScore} (${pv.coverageGrade}) · Bulk ${pv.bulkGrade} · Safety ${pv.safetyGrade} · Consistency ${pv.consistencyGrade}`,
+    coverage_note: metaCoverageNote,
+    weighted_matchup_quality_pct: weightedMatchupQualityPct,
+    weighted_matchup_quality_grade: weightedMatchupQualityGrade,
+    weighted_matchup_quality_note: metaCoverageNote,
+    meta_coverage_pct: pv.metaCoveragePct,
+    meta_coverage_weighted_pct: pv.weightedMetaCoveragePct,
+    meta_coverage_answered: pv.metaCoverageAnswered,
+    meta_coverage_total: pv.metaCoverageTotal,
+    meta_coverage_unanswered: pv.metaCoverageUnanswered,
+    meta_coverage_by_answers: pv.metaCoverageByAnswerCount,
     threat_score: pv.threatScore,
     pvpoke_grades: {
       coverage: pv.coverageGrade,
+      weighted_matchup_quality: weightedMatchupQualityGrade,
       bulk: pv.bulkGrade,
       safety: pv.safetyGrade,
       consistency: pv.consistencyGrade,
@@ -209,6 +576,15 @@ function buildTeamCohesionFromPvPoke(
     safety_score: pv.safetyScore,
     consistency_score: pv.consistencyScore,
     avg_bulk: pv.avgBulk,
+    answer_rows: pv.answerRows,
+    answer_counts: pv.answerCounts,
+    shared_weaknesses: pv.sharedWeaknesses,
+    matchup_bands: pv.matchupBands,
+    weighted_coverage_pct: pv.weightedCoveragePct,
+    shared_weakness_penalty: pv.sharedWeaknessPenalty,
+    meta_weight_source: pv.metaWeightSource,
+    meta_weight_note: pv.metaWeightNote,
+    meta_weight_actual_usage: pv.metaWeightActualUsage,
   };
 }
 
@@ -232,6 +608,269 @@ export function scoreTeamCohesion(
   return buildTeamCohesionFromPvPoke(members, pv, threats.length);
 }
 
+export function classifyTeamArchetype(
+  combatants: Combatant[],
+  pv: PvPokeTeamOverview,
+  rolesByUid: Record<string, string>,
+): { code: 'AAA' | 'ABB' | 'ABC'; label: string; reasons: string[] } {
+  const counts = new Map<string, string[]>();
+  for (const c of combatants) {
+    for (const t of new Set(c.types)) {
+      if (!t || t === 'none') continue;
+      const list = counts.get(t) || [];
+      list.push(c.uid);
+      counts.set(t, list);
+    }
+  }
+  const reasons: string[] = [];
+  const sharedAll = Array.from(counts.entries()).find(([, uids]) => uids.length >= 3);
+  const backline = combatants
+    .filter((c) => rolesByUid[c.uid] === 'safe_swap' || rolesByUid[c.uid] === 'closer')
+    .map((c) => c.uid);
+  const sharedWeak = pv.sharedWeaknesses;
+  const backlineCounters = (pv.answerRows || []).filter((row) => {
+    const backlineResults = row.members.filter((mr) => backline.includes(mr.uid));
+    return backlineResults.length === 2 && backlineResults.every((mr) => mr.winner !== 'member');
+  });
+  const leadUid = combatants.find((c) => rolesByUid[c.uid] === 'lead')?.uid;
+  const protectedCounters = leadUid
+    ? backlineCounters.filter((row) => {
+        const lead = row.members.find((mr) => mr.uid === leadUid);
+        return Boolean(lead && lead.winner === 'member');
+      }).length
+    : 0;
+
+  if (sharedAll) {
+    const [type, uids] = sharedAll;
+    reasons.push(`All three members share the ${type} type.`);
+    reasons.push('The team uses a same-type core instead of three separate defensive roles.');
+    return { code: 'AAA', label: `AAA (${type.toUpperCase()} core)`, reasons };
+  }
+
+  const pairs = Array.from(counts.entries()).filter(([, uids]) => uids.length >= 2);
+  for (const [type, uids] of pairs) {
+    const pairIsBackline = uids.length === 2 && uids.every((uid) => backline.includes(uid));
+    const coveredWeak = sharedWeak.filter((sw) =>
+      sw.members.some((mr) => uids.includes(mr.uid) && mr.winner === 'member'),
+    ).length;
+    const pairCoversWeakness = sharedWeak.length === 0 || coveredWeak >= Math.ceil(sharedWeak.length * 0.5);
+    if (pairIsBackline && pairCoversWeakness) {
+      reasons.push(`Two members share the ${type} type and form the safe-switch/closer core.`);
+      reasons.push(
+        sharedWeak.length === 0
+          ? 'No shared weakness blocks the shared-type pair.'
+          : `The pair covers ${coveredWeak}/${sharedWeak.length} shared weaknesses.`,
+      );
+      if (backlineCounters.length > 0) {
+        reasons.push(
+          `Backline common counters: ${backlineCounters.slice(0, 3).map((sw) => sw.name).join(', ')} (lead covers ${protectedCounters}/${backlineCounters.length}).`,
+        );
+      }
+      return { code: 'ABB', label: `ABB (${type.charAt(0).toUpperCase() + type.slice(1)} core)`, reasons };
+    }
+    reasons.push(
+      `A shared ${type} type pair exists, but it does not form a supported safe-switch/closer core or cover enough shared weaknesses.`,
+    );
+  }
+  if (sharedWeak.length > 0) {
+    reasons.push(`Shared weaknesses: ${sharedWeak.slice(0, 4).map((sw) => sw.name).join(', ')}.`);
+  } else {
+    reasons.push('No threat beats all three members in the evaluated meta pool.');
+  }
+  if (backlineCounters.length > 0) {
+    reasons.push(`Backline common counters: ${backlineCounters.slice(0, 3).map((sw) => sw.name).join(', ')}.`);
+  }
+  reasons.push('Members cover three separate roles with no evidence-backed same-type core.');
+  return { code: 'ABC', label: 'ABC Balanced', reasons };
+}
+
+export const RECOMMENDATION_MIN_COVERAGE_PCT = 60;
+export const RECOMMENDATION_MIN_SCORE = 60;
+export const MAX_SHARED_RECOMMENDATION_MEMBERS = 1;
+export const DIVERSITY_PENALTY_PER_SHARED_MEMBER = 6;
+export const BELOW_THRESHOLD_READY_TAG = 'cheapest_ready_below_threshold';
+
+export function meetsRecommendationQuality(coveragePct: number, rawScore: number): boolean {
+  return coveragePct >= RECOMMENDATION_MIN_COVERAGE_PCT && rawScore >= RECOMMENDATION_MIN_SCORE;
+}
+
+export function countSharedRecommendationMembers(a: string[], b: string[]): number {
+  const bSet = new Set(b);
+  return Array.from(new Set(a)).filter((id) => bSet.has(id)).length;
+}
+
+export function isDiverseRecommendationPair(a: string[], b: string[]): boolean {
+  return countSharedRecommendationMembers(a, b) <= MAX_SHARED_RECOMMENDATION_MEMBERS;
+}
+
+export function applyRecommendationDiversityPenalty(
+  rawScore: number,
+  sharedMemberCount: number,
+): { raw_score: number; diversity_penalty: number; final_score: number; grade: string } {
+  const raw = Math.round(rawScore * 10) / 10;
+  const diversityPenalty = Math.max(0, sharedMemberCount) * DIVERSITY_PENALTY_PER_SHARED_MEMBER;
+  const finalScore = Math.max(0, Math.round((raw - diversityPenalty) * 10) / 10);
+  return {
+    raw_score: raw,
+    diversity_penalty: diversityPenalty,
+    final_score: finalScore,
+    grade: pvpokeLetterGrade(finalScore, 100),
+  };
+}
+
+function buildCandidatePoolDiagnostics(
+  mons: MonModel[],
+  dex: Dex,
+  key: number | string,
+  leagueLabel: string,
+  cap: number,
+  isCup: boolean,
+  pool: { m: MonModel; e: NonNullable<MonModel['best_pvp']> }[],
+): CandidatePoolDiagnostic {
+  const cupSpec = isCup ? BASE_CUPS[String(key)] : undefined;
+  const cupDef = isCup ? CUP_DEFINITIONS[String(key)] : undefined;
+  const openGlTopSids = (dex.pvpRows.get(1500) || []).map(([sid]) => sid);
+  const banned = cupDef
+    ? resolveCupBannedSpecies(
+        { banned_species: cupDef.banned_species || [], ban_top_open_gl: cupDef.ban_top_open_gl },
+        openGlTopSids,
+      )
+    : new Set<string>();
+
+  const poolRankByUid = new Map<string, number>();
+  pool.forEach((x, i) => poolRankByUid.set(x.m.uid, i + 1));
+  const dexCounts = new Map<number, number>();
+  for (const item of pool) dexCounts.set(item.m.dex, (dexCounts.get(item.m.dex) || 0) + 1);
+  const sameDexPairsOther = new Map<number, number>();
+  let totalSamePairs = 0;
+  for (const [d, count] of dexCounts) {
+    const pairs = (count * (count - 1)) / 2;
+    totalSamePairs += pairs;
+    sameDexPairsOther.set(d, pairs);
+  }
+  const comboCountForItem = (item: { m: MonModel }): number => {
+    if (pool.length < 3) return 0;
+    const same = dexCounts.get(item.m.dex) || 1;
+    const different = pool.length - same;
+    if (different < 2) return 0;
+    const pairs = (different * (different - 1)) / 2;
+    const ownPairs = sameDexPairsOther.get(item.m.dex) || 0;
+    return Math.max(0, pairs - (totalSamePairs - ownPairs));
+  };
+
+  const entries: CandidateDiagnosticEntry[] = mons.map((m) => {
+    const name = displaySpecies(m);
+    const species = cleanSpeciesName(m.species?.speciesName || `Dex ${m.dex}`);
+    const base = {
+      id: m.uid,
+      name,
+      species,
+      shadow: m.is_shadow,
+      cp: m.cp,
+      iv: ivStr(m),
+      level: Math.round(m.level * 10) / 10,
+      verdict: m.verdict,
+    };
+
+    let cupEligible = false;
+    let cupRuleReason = '';
+    if (!m.species) {
+      cupRuleReason = 'species data not found';
+    } else if (isCup && cupDef) {
+      const res = evaluateCupCandidate(m, { banned, def: cupDef, dex });
+      cupEligible = res.ok;
+      cupRuleReason = res.reason;
+    } else {
+      cupEligible = m.cp <= cap;
+      cupRuleReason = cupEligible ? `CP ${m.cp} <= ${cap}` : `CP ${m.cp} > ${cap}`;
+    }
+
+    const entry = isCup ? m.cup_pvp.find((e) => e.cup === key) : m.pvp.find((e) => e.cap === key);
+    const metaFields = entry
+      ? {
+          target_species: entry.name,
+          species_rank: entry.species_rank,
+          iv_rank: entry.iv_rank,
+          composite: entry.composite,
+        }
+      : {};
+    const exclude = (
+      stage: CandidateDiagnosticEntry['exclusion_stage'],
+      reason: string,
+      extra: Partial<CandidateDiagnosticEntry> = {},
+    ): CandidateDiagnosticEntry => ({
+      ...base,
+      ...metaFields,
+      cup_eligible: cupEligible,
+      cup_rule_reason: cupRuleReason,
+      in_candidate_pool: false,
+      in_team_evaluation: false,
+      exclusion_stage: stage,
+      reason,
+      ...extra,
+    });
+
+    if (!m.species) return exclude('species_data', 'species data not found');
+    if (isOutOfPlay(m)) {
+      return exclude(
+        'out_of_play',
+        `verdict ${m.verdict} is out of play (REVIEW, TRANSFER and TRADE are excluded from team building)`,
+      );
+    }
+    if (!entry) {
+      if (isCup) {
+        if (!cupEligible) {
+          return exclude('cup_rules', cupRuleReason || `not eligible for ${leagueLabel}`);
+        }
+        const desc = dex.descendants(m.species.speciesId);
+        const allowedDesc = cupSpec ? desc.filter((d) => dex.cupAllows(d, cupSpec)) : [];
+        if (allowedDesc.length === 0) {
+          return exclude('cup_rules', `no evolution form of ${species} is allowed in ${leagueLabel}`);
+        }
+        return exclude(
+          'no_ranking_entry',
+          `no ${leagueLabel} ranking entry for ${species} or allowed evolution form(s): ${allowedDesc.join(', ')}`,
+        );
+      }
+      return exclude('no_ranking_entry', `no ${leagueLabel} ranking entry for ${species} or its evolutions`);
+    }
+    if (!entry.eligible) {
+      let why = entry.ineligible_reason || '';
+      if (!why) {
+        if (m.cp > cap) why = `CP ${m.cp} > ${cap}`;
+        else if (m.level > entry.target_level + 0.01) why = `already L${m.level} > target L${entry.target_level}`;
+        else why = `not eligible for ${leagueLabel}`;
+      }
+      return exclude('entry_ineligible', why);
+    }
+    const poolRank = poolRankByUid.get(m.uid);
+    if (poolRank === undefined) {
+      return exclude('cup_rules', 'excluded from the team search by the eligibility filters');
+    }
+    const combinations = comboCountForItem({ m });
+    return exclude(
+      'included',
+      combinations > 0
+        ? `included in the full eligible pool at rank #${poolRank} of ${pool.length}; evaluated in ${combinations} team combinations`
+        : `included in the full eligible pool at rank #${poolRank} of ${pool.length}; fewer than 3 eligible Pokémon, so no team combinations were evaluated`,
+      {
+        in_candidate_pool: true,
+        in_team_evaluation: combinations > 0,
+        pool_rank: poolRank,
+        combination_count: combinations,
+      },
+    );
+  });
+
+  return {
+    inventory_total: mons.length,
+    cup_eligible_count: entries.filter((e) => e.cup_eligible).length,
+    qualified_count: pool.length,
+    pool_size: pool.length,
+    entries,
+  };
+}
+
 function buildTeamsForKey(
   mons: MonModel[],
   dex: Dex,
@@ -240,40 +879,33 @@ function buildTeamsForKey(
   leagueLabel: string,
   cap: number,
   isCup: boolean,
+  ledger?: Ledger,
 ): LeagueTeamsBlock {
   const ptCfg = cfg.pvp_teams;
-  const perLeague = Number(ptCfg.top_n ?? 5);
-  const maxRank = Number(ptCfg.species_rank_max ?? 200);
-  const maxIvRank = Math.min(50, Number(cfg.pvp?.keep_iv_rank ?? 50), Number(ptCfg.iv_rank_max ?? 50));
+  const perLeague = Math.max(0, Number(ptCfg.top_n ?? 5));
 
+  // Every owned, in-play specimen that passes the real format rules is eligible.
+  // IV rank and species rank are scoring inputs, never hard eligibility gates.
   const pool: { m: MonModel; e: NonNullable<MonModel['best_pvp']> }[] = [];
   for (const m of mons) {
     if (isOutOfPlay(m) || !m.species) continue;
     const entries = isCup ? m.cup_pvp : m.pvp;
-    const hit = entries.find(
-      (e) =>
-        (isCup ? e.cup === key : e.cap === key) &&
-        e.eligible &&
-        e.species_rank <= maxRank &&
-        (cap >= 10000 || e.iv_rank <= maxIvRank),
-    );
+    const hit = entries.find((e) => (isCup ? e.cup === key : e.cap === key) && e.eligible);
     if (hit) pool.push({ m, e: hit });
   }
   pool.sort((a, b) => a.e.composite - b.e.composite || b.m.cp - a.m.cp);
 
-  // Deduplicate by target speciesId (e.sid) so catching duplicate copies never crowds other species out of topPool
-  const seenSids = new Set<string>();
-  const dedupedPool: typeof pool = [];
+  // Keep every eligible specimen for evaluation; same-species specimens are distinct specimens.
+  const candidateDiagnostics = buildCandidatePoolDiagnostics(mons, dex, key, leagueLabel, cap, isCup, pool);
+  const planByUid = new Map<string, TeamMovePlan>();
   for (const item of pool) {
-    if (seenSids.has(item.e.sid)) continue;
-    seenSids.add(item.e.sid);
-    dedupedPool.push(item);
+    planByUid.set(item.m.uid, buildTeamMovePlan(item.m, item.e, dex, key, isCup));
   }
-
-  const topPool = dedupedPool.slice(0, Math.min(24, dedupedPool.length));
-  const topCombatants: Combatant[] = topPool.map((item) => {
+  const topCombatants: Combatant[] = pool.map((item) => {
     const baseSid = item.e.sid.replace(/_shadow$/, '');
     const sp = dex.byId.get(baseSid) || item.m.species!;
+    const plan = planByUid.get(item.m.uid)!;
+    const usePlan = Boolean(plan.move_ids.fastMoveId && plan.move_ids.charged1Id);
     return buildCombatant(
       sp,
       item.m.a,
@@ -284,85 +916,111 @@ function buildTeamsForKey(
       dex,
       key,
       item.m,
+      usePlan ? plan.move_ids : undefined,
+      usePlan,
     );
   });
+  const costByUid = new Map<string, MemberCostInternal>();
+  for (const item of pool) {
+    const plan = planByUid.get(item.m.uid)!;
+    costByUid.set(item.m.uid, buildMemberTeamCost(item.m, item.e, plan, dex));
+  }
 
-  const pre =
-    topPool.length >= 3 ? precomputePvPokeCandidateMatrix(topCombatants, key, dex, 40) : null;
+  const pre = pool.length >= 3 ? precomputePvPokeCandidateMatrix(topCombatants, key, dex, 40, dex.getThreatWeights(key)) : null;
   const threatsTotal = (dex.threats.get(key) || []).length;
   const cupKey = isCup ? String(key) : undefined;
+  const search = pre
+    ? evaluateAllTeamTriples(
+        pre,
+        pool.map((x) => x.m.dex),
+        cap,
+        cupKey,
+        {
+          keepTop: Math.max(150, perLeague * 25),
+          qualityMinCoveragePct: RECOMMENDATION_MIN_COVERAGE_PCT,
+          qualityMinScore: RECOMMENDATION_MIN_SCORE,
+        },
+      )
+    : {
+        top: [] as EvaluatedTeamTriple[],
+        topQuality: [] as EvaluatedTeamTriple[],
+        stats: {
+          eligible_specimens: pool.length,
+          combinations_considered: 0,
+          combinations_evaluated: 0,
+          combinations_skipped: 0,
+          skipped_reasons: [],
+          role_arrangements_evaluated: 0,
+        },
+      };
+  const searchDiagnostics: TeamSearchDiagnostics = {
+    ...search.stats,
+    best_performance_score: search.top[0]?.score,
+    best_performance_coverage_pct: search.top[0]?.coveragePct,
+    best_performance_weighted_matchup_quality_pct: search.top[0]?.coveragePct,
+  };
+  const candidates: { team: LeagueTeamsBlock['teams'][number]; pv: PvPokeTeamOverview; archetypeCode: 'AAA' | 'ABB' | 'ABC' }[] = [];
+  const detailSeen = new Set<string>();
+  const detailTriples: EvaluatedTeamTriple[] = [];
+  const addDetail = (ev: EvaluatedTeamTriple) => {
+    const key3 = `${ev.i}|${ev.j}|${ev.k}`;
+    if (detailSeen.has(key3)) return;
+    detailSeen.add(key3);
+    detailTriples.push(ev);
+  };
+  const detailEach = Math.max(15, perLeague * 4);
+  search.top.slice(0, detailEach).forEach(addDetail);
+  search.topQuality.slice(0, detailEach).forEach(addDetail);
+  detailTriples.sort(
+    (a, b) => b.score - a.score || b.coveragePct - a.coveragePct || b.roleTotal - a.roleTotal || a.i - b.i || a.j - b.j || a.k - b.k,
+  );
 
-  const teams: LeagueTeamsBlock['teams'] = [];
-  // One team per format (league or cup). This set is local to this call, so a Pokémon
-  // that is on an Open Great League team can still qualify for and appear on cup teams,
-  // and the same team can recur across different formats when it qualifies. Only an
-  // exact duplicate of this same format's team is blocked.
-  const usedTriples = new Set<string>();
-  const usedMonsCount = new Map<string, number>();
-
-  for (let t = 0; t < perLeague && topPool.length >= 3 && pre; t++) {
-    let bestTriple: typeof pool | null = null;
-    let bestOverview: PvPokeTeamOverview | null = null;
-    let bestScore = -1e9;
-
-    for (let i = 0; i < topPool.length; i++) {
-      for (let j = i + 1; j < topPool.length; j++) {
-        if (topPool[i].m.dex === topPool[j].m.dex) continue;
-        for (let k = j + 1; k < topPool.length; k++) {
-          if (topPool[k].m.dex === topPool[i].m.dex || topPool[k].m.dex === topPool[j].m.dex) {
-            continue;
-          }
-          const trio = [topPool[i], topPool[j], topPool[k]];
-          // Team identity is the set of target species, not the copy IDs: the same team
-          // must not repeat within this format, even if a different copy were picked.
-          const sig = trio.map((x) => x.e.sid).sort().join('|');
-          if (usedTriples.has(sig)) continue;
-
-          const pv = scorePrecomputedTriplePvPoke(
-            [i, j, k],
-            [topCombatants[i], topCombatants[j], topCombatants[k]],
-            pre,
-            cap,
-            cupKey,
-          );
-          const reusePenalty = trio.reduce((s, x) => s + (usedMonsCount.get(x.m.uid) || 0) * 6, 0);
-          // Small rank tiebreaker (max ~0.2) so meta quality breaks exact ties without overriding PvPoke grade
-          const rankTie = trio.reduce((s, x) => s + Math.max(0, 60 - x.e.species_rank) * 0.001, 0);
-          const net = pv.score - reusePenalty + rankTie;
-          if (net > bestScore) {
-            bestScore = net;
-            bestTriple = trio;
-            bestOverview = pv;
-          }
-        }
-      }
-    }
-
-    if (!bestTriple || !bestOverview) break;
-    const bestCohesion = buildTeamCohesionFromPvPoke(bestTriple, bestOverview, threatsTotal);
-    const sig = bestTriple.map((x) => x.e.sid).sort().join('|');
-    usedTriples.add(sig);
-    for (const x of bestTriple) {
-      usedMonsCount.set(x.m.uid, (usedMonsCount.get(x.m.uid) || 0) + 1);
-    }
-
-    // Run A:4 PvPoke battle.js 3-member simulation for Lead/Safe-Swap/Closer & Archetype
+  for (let t = 0; t < detailTriples.length && pre; t++) {
+    const ev = detailTriples[t];
+    const bestIndices: [number, number, number] = [ev.i, ev.j, ev.k];
+    const bestTriple = bestIndices.map((idx) => pool[idx]);
+    const trioCombatants = bestIndices.map((idx) => topCombatants[idx]);
+    const bestOverview = scorePrecomputedTriplePvPoke(bestIndices, trioCombatants, pre, cap, cupKey);
     const simCov = scoreTeamBattleCoverage(
       bestTriple.map((x) => ({
         m: x.m,
         targetSid: x.e.sid,
         targetLvl: x.e.target_level,
+        movePlan: planByUid.get(x.m.uid),
       })),
       key,
       dex,
+      pre.metaPool,
     );
-    bestCohesion.archetype = simCov.archetype;
+    const roleRes = assignTeamRoles(bestIndices, trioCombatants, pre, simCov.memberMetrics);
+    const rolesByUid: Record<string, string> = {};
+    const roleInfoByUid = new Map(roleRes.assignments.map((a) => [a.uid, a]));
+    for (const a of roleRes.assignments) rolesByUid[a.uid] = a.role;
+    const bestCohesion = buildTeamCohesionFromPvPoke(bestTriple, bestOverview, threatsTotal, rolesByUid);
+    const arch = classifyTeamArchetype(trioCombatants, bestOverview, rolesByUid);
+    bestCohesion.archetype = arch.label;
+    bestCohesion.archetype_code = arch.code;
+    bestCohesion.archetype_reasons = arch.reasons;
     bestCohesion.battle_win_0v0 = simCov.win0v0;
     bestCohesion.battle_win_1v1 = simCov.win1v1;
     bestCohesion.battle_win_2v2 = simCov.win2v2;
+    bestCohesion.shield_coverage_note =
+      `Individual 1v1 simulations (0v0/1v1/2v2 shields): percentage of the ${simCov.poolSize}-opponent unique base-species meta pool where at least one team member wins. Ties do not count as wins. Not full 3v3 performance.`;
+    bestCohesion.battle_pool_size = simCov.poolSize;
 
-    const members: TeamMemberReport[] = bestTriple.map((x) => {
-      const br = simCov.rolesByUid.get(x.m.uid);
+    const costItems = bestTriple.map((x) => costByUid.get(x.m.uid)!);
+    const teamCost = aggregateTeamCost(costItems, ledger);
+    bestCohesion.team_cost = teamCost;
+    const eliteMoves = Array.from(
+      new Set(bestTriple.flatMap((x) => planByUid.get(x.m.uid)?.needs_elite_tm || [])),
+    );
+    bestCohesion.elite_tm_required = eliteMoves.length > 0;
+    bestCohesion.elite_tm_moves = eliteMoves;
+
+    const members: TeamMemberReport[] = bestTriple.map((x, idx) => {
+      const plan = planByUid.get(x.m.uid)!;
+      const info = roleInfoByUid.get(x.m.uid);
+      const memberCost = costByUid.get(x.m.uid)!.summary;
       return {
         id: x.m.uid,
         name: cleanSpeciesName(x.e.name),
@@ -378,24 +1036,255 @@ function buildTeamsForKey(
           x.m.species && x.e.sid.replace(/_shadow$/, '') !== x.m.species.speciesId
             ? cleanSpeciesName(x.m.species.speciesName)
             : null,
-        role: bestCohesion.roles[x.m.uid] || 'flex',
+        role: info?.role || 'flex',
         roles: dex.roleScores(key, x.e.sid),
-        battle_role: br?.battle_role,
-        switch_win_rate: br?.switch_win_rate,
+        battle_role: info?.role,
+        switch_win_rate: info?.switch_win_rate ?? simCov.memberMetrics.get(x.m.uid)?.winSwitch,
+        role_reason: info?.role_reason,
+        recommended_moveset: plan.moveset,
+        move_plan: plan,
+        team_cost: memberCost,
+        elite_tm_required: plan.needs_elite_tm.length > 0,
       };
     });
-
-    // Order team members Lead -> Safe Swap -> Closer cleanly
     const roleOrder = { lead: 0, safe_swap: 1, closer: 2 };
     members.sort((a, b) => (roleOrder[a.battle_role || 'closer'] ?? 2) - (roleOrder[b.battle_role || 'closer'] ?? 2));
 
-    teams.push({
-      n: t + 1,
-      members,
-      score: Math.round(bestScore * 10) / 10,
-      cohesion: bestCohesion,
+    const why: string[] = [];
+    const counts = bestOverview.answerCounts;
+    why.push(
+      `Weighted Matchup Quality ${bestOverview.weightedMatchupQualityPct}% — margin-weighted individual 1v1 quality, not full 3v3 performance. Meta Coverage: ${bestOverview.metaCoverageAnswered}/${bestOverview.metaCoverageTotal} opponents have at least one winning 1v1 answer (${bestOverview.metaCoveragePct}% unweighted, ${bestOverview.weightedMetaCoveragePct}% weighted); ${bestOverview.metaCoverageUnanswered} have no winning answer. Opponent answers: ${bestOverview.metaCoverageByAnswerCount.three} beaten by all three, ${bestOverview.metaCoverageByAnswerCount.two} beaten by two, ${bestOverview.metaCoverageByAnswerCount.one} beaten by one, ${counts.uncovered} with no winning answer; ${counts.tie_matchups ?? 0} tied member matchup(s).`,
+    );
+    why.push(
+      `Grades: Weighted Matchup Quality ${bestOverview.weightedMatchupQualityGrade}, bulk ${bestOverview.bulkGrade}, safety ${bestOverview.safetyGrade}, consistency ${bestOverview.consistencyGrade}.`,
+    );
+    if (bestOverview.sharedWeaknesses.length > 0) {
+      why.push(`Shared weaknesses: ${bestOverview.sharedWeaknesses.slice(0, 4).map((sw) => sw.name).join(', ')}.`);
+    } else {
+      why.push('No opponent in the evaluated meta pool beats all three members.');
+    }
+    if (eliteMoves.length > 0) why.push(`Requires Elite TM: ${eliteMoves.join(', ')}.`);
+    why.push(...arch.reasons.slice(0, 2));
+    bestCohesion.why_it_works = why;
+    bestCohesion.main_threats = (bestOverview.sharedWeaknesses.length > 0
+      ? bestOverview.sharedWeaknesses
+      : bestOverview.topThreats.map((th) => ({ name: th.name, sid: th.sid, rank: th.rank, weight: th.weight ?? 0, members: [] }))
+    )
+      .slice(0, 6)
+      .map((t) => t.name);
+
+    candidates.push({
+      team: {
+        n: t + 1,
+        members,
+        score: Math.round(bestOverview.score * 10) / 10,
+        raw_score: Math.round(bestOverview.score * 10) / 10,
+        diversity_penalty: 0,
+        cohesion: bestCohesion,
+        recommendation_tags: [],
+      },
+      pv: bestOverview,
+      archetypeCode: arch.code,
     });
   }
+
+  const selected: typeof candidates = [];
+  const remaining = candidates.slice();
+  const recommendationNotes: string[] = [];
+  const meetsQuality = (c: (typeof candidates)[number]) =>
+    meetsRecommendationQuality(c.pv.coveragePct, c.pv.score);
+  // Count shared species as shared members, so different specimens of the same species do not fill the list.
+  const typeIds = (c: (typeof candidates)[number]) =>
+    c.team.members.map((m) => `${m.name}|${m.shadow ? 'shadow' : 'normal'}`);
+  const sharedMembers = (a: (typeof candidates)[number], b: (typeof candidates)[number]) =>
+    countSharedRecommendationMembers(typeIds(a), typeIds(b));
+  const isDiverse = (c: (typeof candidates)[number]) =>
+    selected.every((s) => isDiverseRecommendationPair(typeIds(c), typeIds(s)));
+  const finalizePick = (picked: (typeof candidates)[number], tag: string, qualityMet: boolean) => {
+    const sharedTotal = selected.reduce((sum, s) => sum + sharedMembers(picked, s), 0);
+    const scored = applyRecommendationDiversityPenalty(picked.pv.score, sharedTotal);
+    picked.team.raw_score = scored.raw_score;
+    picked.team.diversity_penalty = scored.diversity_penalty;
+    picked.team.score = scored.final_score;
+    picked.team.recommendation_tags = Array.from(new Set([...(picked.team.recommendation_tags || []), tag]));
+    const cohesion = picked.team.cohesion!;
+    cohesion.raw_score = scored.raw_score;
+    cohesion.diversity_penalty = scored.diversity_penalty;
+    cohesion.score = scored.final_score;
+    cohesion.grade = scored.grade;
+    cohesion.quality_threshold_met = qualityMet;
+    cohesion.recommendation_tags = picked.team.recommendation_tags;
+    selected.push(picked);
+  };
+  const take = (
+    predicate: (c: (typeof candidates)[number]) => boolean,
+    metric: (c: (typeof candidates)[number]) => number,
+    tag: string,
+  ) => {
+    let bestIdx = -1;
+    let bestVal = -1e18;
+    for (let i = 0; i < remaining.length; i++) {
+      const c = remaining[i];
+      if (!predicate(c) || !isDiverse(c)) continue;
+      const val = metric(c);
+      if (val > bestVal) {
+        bestVal = val;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) return false;
+    const [picked] = remaining.splice(bestIdx, 1);
+    finalizePick(picked, tag, meetsQuality(picked));
+    return true;
+  };
+  const noteNoPick = (category: string, predicate: (c: (typeof candidates)[number]) => boolean) => {
+    if (remaining.some(predicate)) {
+      recommendationNotes.push(
+        `${category}: no sufficiently different team is available (maximum ${MAX_SHARED_RECOMMENDATION_MEMBERS} shared member with earlier recommendations).`,
+      );
+    } else {
+      recommendationNotes.push(
+        `${category}: no suitable team found. No team met the minimum quality threshold (Weighted Matchup Quality at least ${RECOMMENDATION_MIN_COVERAGE_PCT}% and overall score at least ${RECOMMENDATION_MIN_SCORE}).`,
+      );
+    }
+  };
+  const costUnitsOf = (c: (typeof candidates)[number]) => {
+    const cost = c.team.cohesion?.team_cost;
+    if (!cost) return Infinity;
+    return (
+      cost.stardust / 10000 +
+      cost.candy / 50 +
+      cost.xl_candy / 25 +
+      cost.fast_tm * 2 +
+      cost.charged_tm * 2 +
+      cost.unknown_costs.length * 1000
+    );
+  };
+
+  if (perLeague > 0) {
+    const predicate = (c: (typeof candidates)[number]) => meetsQuality(c);
+    if (!take(predicate, (c) => c.pv.score, 'best_overall')) noteNoPick('Best overall', predicate);
+  }
+  if (selected.length < perLeague) {
+    const predicate = (c: (typeof candidates)[number]) => meetsQuality(c);
+    if (!take(predicate, (c) => c.pv.score, 'alternative')) {
+      noteNoPick('Additional recommendation', predicate);
+    }
+  }
+  if (selected.length < perLeague) {
+    const predicate = (c: (typeof candidates)[number]) => meetsQuality(c);
+    if (!take(predicate, (c) => c.pv.score, 'alternative')) {
+      noteNoPick('Additional recommendation', predicate);
+    }
+  }
+  if (selected.length < perLeague) {
+    const predicate = (c: (typeof candidates)[number]) => meetsQuality(c);
+    let qualityPick = true;
+    if (selected.length === 0) {
+      // No team meets the quality threshold. Still show the best-performing teams from the full search, clearly labelled below threshold.
+      qualityPick = take(() => true, (c) => c.pv.score, 'top_performance_below_threshold');
+      if (qualityPick) {
+        recommendationNotes.push(
+          `Best balanced: no suitable team met the recommended quality threshold (Weighted Matchup Quality at least ${RECOMMENDATION_MIN_COVERAGE_PCT}% and overall score at least ${RECOMMENDATION_MIN_SCORE}). The highest-performance teams from the full eligible search are shown below the threshold with a warning; affordability is labelled separately and did not replace stronger teams.`,
+        );
+      }
+    } else {
+      qualityPick = take(predicate, (c) => c.pv.score, 'alternative');
+    }
+    if (!qualityPick && selected.length === 0) {
+      // No team meets the quality threshold. Show the lowest-cost non-Elite team, truthfully labelled by cost status.
+      let bestIdx = -1;
+      // Prefer a READY team first; only fall back to another cost status when no READY team exists.
+      for (const readyOnly of [true, false]) {
+        let bestCost = Infinity;
+        let bestRaw = -1e18;
+        for (let i = 0; i < remaining.length; i++) {
+          const c = remaining[i];
+          if (c.team.cohesion?.elite_tm_required || !isDiverse(c)) continue;
+          if (readyOnly && c.team.cohesion?.team_cost?.allocation_status !== 'READY') continue;
+          const cost = costUnitsOf(c);
+          if (bestIdx < 0 || cost < bestCost || (cost === bestCost && c.pv.score > bestRaw)) {
+            bestCost = cost;
+            bestRaw = c.pv.score;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx >= 0) break;
+      }
+      if (bestIdx >= 0) {
+        const [picked] = remaining.splice(bestIdx, 1);
+        const status = picked.team.cohesion?.team_cost?.allocation_status;
+        const tag =
+          status === 'READY'
+            ? BELOW_THRESHOLD_READY_TAG
+            : `cheapest_${String(status || 'unknown').toLowerCase()}_below_threshold`;
+        finalizePick(picked, tag, false);
+        const statusLabel = status ? status.replace(/_/g, ' ') : 'unknown cost status';
+        recommendationNotes.push(
+          status === 'READY'
+            ? 'Best affordable: no READY team met the recommended quality threshold. The cheapest READY team is shown below the threshold; check its Weighted Matchup Quality grade, Meta Coverage and shared weaknesses.'
+            : `Best affordable: no team met the recommended quality threshold. The lowest-cost non-Elite team is shown below the threshold with cost status ${statusLabel}; check its Weighted Matchup Quality grade, Meta Coverage and shared weaknesses.`,
+        );
+      } else if (remaining.some(predicate)) {
+        recommendationNotes.push(
+          `Best affordable: no sufficiently different team is available (maximum ${MAX_SHARED_RECOMMENDATION_MEMBERS} shared member with earlier recommendations).`,
+        );
+      } else {
+        recommendationNotes.push(
+          `Best affordable: no suitable team found. No team met the minimum quality threshold (Weighted Matchup Quality at least ${RECOMMENDATION_MIN_COVERAGE_PCT}% and overall score at least ${RECOMMENDATION_MIN_SCORE}).`,
+        );
+      }
+    }
+  }
+  if (selected.length < perLeague && remaining.length > 0) {
+    const allowBelowThreshold = selected.length > 0 && selected.some((c) => !meetsQuality(c));
+    const fill = remaining
+      .filter((c) => (meetsQuality(c) || allowBelowThreshold) && isDiverse(c))
+      .sort((a, b) => b.pv.score - a.pv.score)
+      .slice(0, perLeague - selected.length);
+    for (const item of fill) {
+      const idx = remaining.indexOf(item);
+      if (idx >= 0) remaining.splice(idx, 1);
+      const good = meetsQuality(item);
+      finalizePick(item, good ? 'alternative' : 'alternative_below_threshold', good);
+    }
+    if (fill.length === 0) {
+      noteNoPick('Alternative', (c) => meetsQuality(c));
+    }
+  }
+  // Affordability is a separate label. It never changes the performance order or removes a stronger team.
+  const statusRankOf = (c: (typeof candidates)[number]) => {
+    const status = c.team.cohesion?.team_cost?.allocation_status;
+    return status === 'READY' ? 0 : status === 'CHECK' ? 1 : status === undefined ? 2 : status === 'NOT_AFFORDABLE' ? 3 : 4;
+  };
+  let bestAffordableIdx = -1;
+  for (let i = 0; i < selected.length; i++) {
+    const c = selected[i];
+    if (c.team.cohesion?.elite_tm_required) continue;
+    if (bestAffordableIdx < 0) {
+      bestAffordableIdx = i;
+      continue;
+    }
+    const best = selected[bestAffordableIdx];
+    const rank = statusRankOf(c);
+    const bestRank = statusRankOf(best);
+    if (rank < bestRank || (rank === bestRank && costUnitsOf(c) < costUnitsOf(best))) bestAffordableIdx = i;
+  }
+  const anyQualitySelected = selected.some((c) => meetsQuality(c));
+  if (bestAffordableIdx >= 0) {
+    const c = selected[bestAffordableIdx];
+    const affordTag = anyQualitySelected ? 'best_affordable' : 'lowest_cost_below_threshold';
+    c.team.recommendation_tags = Array.from(new Set([...(c.team.recommendation_tags || []), affordTag]));
+    if (c.team.cohesion) c.team.cohesion.recommendation_tags = c.team.recommendation_tags;
+  } else if (selected.length > 0) {
+    recommendationNotes.push('Affordability: none of the selected teams avoids Elite TM; affordability did not replace any stronger team.');
+  }
+  // Performance rank comes first for the final recommendation order.
+  selected.sort((a, b) => b.pv.score - a.pv.score || b.pv.coveragePct - a.pv.coveragePct);
+  const teams: LeagueTeamsBlock['teams'] = selected.slice(0, perLeague).map((c, i) => ({
+    ...c.team,
+    n: i + 1,
+  }));
 
   return {
     league: leagueLabel,
@@ -407,11 +1296,24 @@ function buildTeamsForKey(
     })),
     threat_source: dex.matchupSource.get(key) || 'rankings',
     threat_note: '',
+    meta_weight_source: pre?.metaWeightSource || dex.getThreatWeights(key).source,
+    meta_weight_note: pre?.metaWeightNote || dex.getThreatWeights(key).note,
+    meta_weight_actual_usage: pre?.metaWeightActualUsage ?? dex.getThreatWeights(key).actualUsage,
+    meta_pool_size: pre?.metaPool.length ?? 0,
+    recommendation_notes: recommendationNotes,
+    candidate_diagnostics: candidateDiagnostics,
+    search_diagnostics: searchDiagnostics,
   };
 }
 
-export function buildPvpTeams(mons: MonModel[], dex: Dex, cfg: PogoConfig, caps: number[]): LeagueTeamsBlock[] {
-  return caps.map((cap) => buildTeamsForKey(mons, dex, cfg, cap, LEAGUE_NAMES[cap] || `${cap}`, cap, false));
+export function buildPvpTeams(
+  mons: MonModel[],
+  dex: Dex,
+  cfg: PogoConfig,
+  caps: number[],
+  ledger?: Ledger,
+): LeagueTeamsBlock[] {
+  return caps.map((cap) => buildTeamsForKey(mons, dex, cfg, cap, LEAGUE_NAMES[cap] || `${cap}`, cap, false, ledger));
 }
 
 export function buildCupTeams(
@@ -419,10 +1321,11 @@ export function buildCupTeams(
   dex: Dex,
   cfg: PogoConfig,
   cups: Record<string, CupDef>,
+  ledger?: Ledger,
 ): Record<string, LeagueTeamsBlock> {
   const out: Record<string, LeagueTeamsBlock> = {};
   for (const [cupName, spec] of Object.entries(cups)) {
-    out[cupName] = buildTeamsForKey(mons, dex, cfg, cupName, spec.title || cupName, spec.cap, true);
+    out[cupName] = buildTeamsForKey(mons, dex, cfg, cupName, spec.title || cupName, spec.cap, true, ledger);
   }
   return out;
 }
@@ -3198,6 +4101,10 @@ export function computeGradeAndDetails(
         best_grade: bestG,
         threat_source: blk.threat_source,
         threat_note: blk.threat_note,
+        meta_pool_size: blk.meta_pool_size,
+        recommendation_notes: blk.recommendation_notes,
+        candidate_diagnostics: blk.candidate_diagnostics,
+        search_diagnostics: blk.search_diagnostics,
         teams: blk.teams,
         builds: rel.slice(0, 20).map((b) => ({
           id: b.id,
@@ -3223,6 +4130,10 @@ export function computeGradeAndDetails(
       best_grade: blk.teams[0]?.cohesion?.grade || 'B',
       threat_source: blk.threat_source,
       threat_note: blk.threat_note,
+      meta_pool_size: blk.meta_pool_size,
+      recommendation_notes: blk.recommendation_notes,
+      candidate_diagnostics: blk.candidate_diagnostics,
+      search_diagnostics: blk.search_diagnostics,
       teams: blk.teams,
       builds: reportMons
         .filter((r) => {
@@ -4478,8 +5389,8 @@ export function buildFullReport(params: {
     };
   });
 
-  const teams = buildPvpTeams(mons, dex, cfg, caps);
-  const cupTeams = buildCupTeams(mons, dex, cfg, cups);
+  const teams = buildPvpTeams(mons, dex, cfg, caps, resourceLedger);
+  const cupTeams = buildCupTeams(mons, dex, cfg, cups, resourceLedger);
   const maxTeams = buildMaxTeams(mons, dex, cfg);
   // Pokémon already on a PvP league/cup team or a Max Battle team are not also used as a raid Mega.
   const onOtherTeam = new Set<string>();
