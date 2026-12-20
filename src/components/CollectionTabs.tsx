@@ -835,6 +835,7 @@ export const AllMonsTab: React.FC<AllMonsTabProps> = ({
 interface SettingsTabProps {
   userCfg: UserConfigInput;
   hasRawExport: boolean;
+  report?: ReportJson | null;
   onApplyAndRerun: (nextCfg: UserConfigInput) => void;
   onNotify: (msg: string) => void;
 }
@@ -842,6 +843,7 @@ interface SettingsTabProps {
 export const SettingsTab: React.FC<SettingsTabProps> = ({
   userCfg,
   hasRawExport,
+  report,
   onApplyAndRerun,
   onNotify,
 }) => {
@@ -910,11 +912,27 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const availableLeagues: { id: string; label: string }[] = [
     { id: '1500', label: 'Great (1500)' },
   ];
-  const availableCups: { id: string; label: string }[] = Object.values(BASE_CUPS)
-    .map((def) => ({
-      id: def.key,
-      label: `${def.title} (${def.cap}) · ${def.active_this_season ? 'active' : 'inactive'}`,
-    }))
+  const cupRankingLoaded = useMemo(() => {
+    const out: Record<string, boolean> = {};
+    for (const c of report?.settings?.available_cups || []) {
+      out[c.key] = c.ranking_loaded !== false;
+    }
+    for (const c of report?.cups || []) {
+      if (out[c.key] === undefined) out[c.key] = c.ranking_loaded !== false;
+    }
+    return out;
+  }, [report]);
+  const availableCups: { id: string; label: string; noData: boolean }[] = Object.values(BASE_CUPS)
+    .map((def) => {
+      const noData = cupRankingLoaded[def.key] === false;
+      return {
+        id: def.key,
+        noData,
+        label: `${def.title} (${def.cap}) · ${
+          noData ? 'no ranking data' : def.active_this_season ? 'active' : 'inactive'
+        }`,
+      };
+    })
     .sort(
       (a, b) =>
         Number(Boolean(BASE_CUPS[b.id]?.active_this_season)) -
@@ -982,7 +1000,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     protect_iv_trophy_pct: ivTrophyPct,
     power_level_floor: powerLevelFloor,
     keep_copies: keepCopies,
-    pvp: { ...pvpCfg, leagues: ['1500'], cups: cups.filter((c) => c in BASE_CUPS) },
+    pvp: {
+      ...pvpCfg,
+      leagues: ['1500'],
+      cups: cups.filter((c) => c in BASE_CUPS && cupRankingLoaded[c] !== false),
+    },
     raid: { ...raidCfg, min_iv_pct: raidMinIv, min_atk_iv: raidMinAtk },
     max_battle: { ...maxCfg, respect_current_fast_move: respectFast },
   });
@@ -1066,9 +1088,17 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 <button
                   key={c.id}
                   type="button"
+                  disabled={c.noData}
+                  title={
+                    c.noData
+                      ? 'PvPoke ranking file failed to load (404 or empty). This cup is not evaluated, so toggling it does nothing.'
+                      : undefined
+                  }
                   onClick={() => toggleCup(c.id)}
                   className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
-                    on
+                    c.noData
+                      ? 'cursor-not-allowed border-amber-300 bg-amber-50 text-amber-700 opacity-80 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-300'
+                      : on
                       ? 'border-teal-500 bg-teal-500/12 text-teal-800 dark:text-teal-300'
                       : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-400'
                   }`}
@@ -1078,6 +1108,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               );
             })}
           </div>
+          <p className="mt-2 text-[11px] text-slate-500">
+            Cups marked "no ranking data" have no PvPoke ranking file (404 or empty). They are not
+            evaluated even if they are turned on.
+          </p>
         </div>
 
         <div className="rounded-xl border border-slate-200/80 bg-white p-5 dark:border-slate-800/90 dark:bg-[#0F1B28]">

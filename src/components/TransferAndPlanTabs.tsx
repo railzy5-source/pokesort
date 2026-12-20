@@ -1292,7 +1292,9 @@ export const BuildPlanTab: React.FC<BuildPlanTabProps> = ({
               <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">{row.label}</div>
               {row.state === 'known' ? (
                 <>
-                  <div className="mt-0.5 font-mono text-base font-bold tabular-nums text-slate-900 dark:text-slate-100">{formatNum(row.value ?? 0)}</div>
+                  <div className="mt-0.5 font-mono text-base font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                    {row.value !== undefined ? formatNum(row.value) : 'Per species'}
+                  </div>
                   {row.basis === 'not_listed' && <div className="text-[10px] text-slate-500">none held (not listed)</div>}
                 </>
               ) : (
@@ -1300,6 +1302,9 @@ export const BuildPlanTab: React.FC<BuildPlanTabProps> = ({
                   <div className="mt-0.5 font-mono text-base font-bold text-amber-600 dark:text-amber-400">Unknown</div>
                   <div className="text-[10px] text-slate-500">{row.reason}</div>
                 </>
+              )}
+              {row.required !== undefined && row.required > 0 && (
+                <div className="text-[10px] text-slate-500">Needed: {formatNum(row.required)}</div>
               )}
             </div>
           ))}
