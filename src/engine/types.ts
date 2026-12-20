@@ -520,7 +520,9 @@ export interface CupReportEntry {
   notes: string[];
   /** True only when the cup's PvPoke ranking data really loaded. */
   ranking_loaded: boolean;
-  ranking_status: 'loaded' | 'no_ranking_data';
+  /** True when the cup's ranking file was asked for (active cup or Open Great League). */
+  ranking_requested: boolean;
+  ranking_status: 'loaded' | 'no_ranking_data' | 'not_requested';
   evaluated_count: number;
   candidate_count: number;
   candidates: CupCandidateRow[];
@@ -2274,6 +2276,7 @@ export interface ReportJson {
       mega_allowed: boolean;
       theme_rule: CupThemeRule;
       ranking_loaded: boolean;
+      ranking_requested: boolean;
     }[];
     user_cfg: Record<string, unknown>;
   };

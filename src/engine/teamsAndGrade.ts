@@ -4626,17 +4626,24 @@ export function buildFullReport(params: {
           name: `${name} League`,
           cap: Number(capStr),
         })),
-      available_cups: Object.entries(BASE_CUPS).map(([key, def]) => ({
-        key,
-        name: def.title,
-        active_this_season: Boolean(def.active_this_season),
-        mega_allowed: Boolean(def.mega_allowed),
-        theme_rule: def.theme_rule,
-        ranking_loaded:
+      available_cups: Object.entries(BASE_CUPS).map(([key, def]) => {
+        const rankingLoaded =
           key === 'open_gl'
             ? (remote.ranks[1500]?.length ?? 0) > 0
-            : (remote.cupRanks[key]?.length ?? 0) > 0,
-      })),
+            : (remote.cupRanks[key]?.length ?? 0) > 0;
+        const configured = (cfg.pvp?.cups || []).map(String).includes(key);
+        const rankingRequested =
+          key === 'open_gl' || configured || rankingLoaded || Boolean(remote.cupRankingMissing?.[key]);
+        return {
+          key,
+          name: def.title,
+          active_this_season: Boolean(def.active_this_season),
+          mega_allowed: Boolean(def.mega_allowed),
+          theme_rule: def.theme_rule,
+          ranking_loaded: rankingLoaded,
+          ranking_requested: rankingRequested,
+        };
+      }),
       user_cfg: cfg as unknown as Record<string, unknown>,
     },
     audit: [],

@@ -208,15 +208,25 @@ export function buildCupReport(mons: MonModel[], dex: Dex, cfg: PogoConfig): Cup
       key === 'open_gl'
         ? (dex.pvpRows.get(1500)?.length ?? 0) > 0
         : (dex.cupPos.get(key)?.size ?? 0) > 0;
+    // A cup is requested only when it is active/selected (or Open Great League).
+    // Inactive cups are not downloaded, so they must not be labeled as no data yet.
+    const rankingRequested = key === 'open_gl' || requestedActive || rankingLoaded;
     const missingFields = status.missing_fields.slice();
     const notes = status.notes.slice();
     if (!rankingLoaded) {
-      missingFields.push('ranking_file');
-      notes.push(
-        requestedActive
-          ? 'No PvPoke ranking file loaded for this cup (404 or empty). It was enabled, but it is not active and has no candidate list.'
-          : 'No PvPoke ranking file loaded for this cup. Eligibility is not listed without ranking data.',
-      );
+      if (rankingRequested) {
+        missingFields.push('ranking_file');
+        notes.push(
+          requestedActive
+            ? 'No PvPoke ranking file loaded for this cup (404 or empty). It was enabled, but it is not active and has no candidate list.'
+            : 'No PvPoke ranking file loaded for this cup. Eligibility is not listed without ranking data.',
+        );
+      } else {
+        missingFields.push('ranking_not_requested');
+        notes.push(
+          'Ranking file not requested yet. Turn on this cup to load its PvPoke ranking file.',
+        );
+      }
     }
     const banned = resolveCupBannedSpecies(
       { banned_species: def.banned_species || [], ban_top_open_gl: def.ban_top_open_gl },
@@ -238,7 +248,12 @@ export function buildCupReport(mons: MonModel[], dex: Dex, cfg: PogoConfig): Cup
       missing_fields: missingFields,
       notes,
       ranking_loaded: rankingLoaded,
-      ranking_status: rankingLoaded ? 'loaded' : 'no_ranking_data',
+      ranking_requested: rankingRequested,
+      ranking_status: rankingLoaded
+        ? 'loaded'
+        : rankingRequested
+        ? 'no_ranking_data'
+        : 'not_requested',
       evaluated_count: 0,
       candidate_count: 0,
       candidates: [],
